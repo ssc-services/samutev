@@ -36,7 +36,7 @@ Examples:
     ./samutev.sh -n 'testvm1:c2:m1:d3 testvm2:c4:m2'
                                                 # launch multiple new testvm's   as masterless minions
                                                 #   with special settings for cpu, memory and disk
-                                                #   testvm1 with 2 cpu, 1GB memory and 5GB disk
+                                                #   testvm1 with 2 cpu, 1GB memory and 3GB disk
                                                 #   defaults are c2 m1 d3
     
     # --- one salt-master with at least one minion
