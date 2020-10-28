@@ -3,6 +3,11 @@
 script to deploy quickly local test vm's using multipass.
 test-vms can be deployed either as masterless minion or as a master with minions.
 
+# requirements
+- multipass
+- a salt-repo-base-directory with salt-states and salt-pillars inside
+- internet connection (for things like package install)
+
 # configuration
 
 in `samutev.conf` customize these settings to your need:
@@ -18,11 +23,11 @@ Further, in `samutev.conf` you can customize [cloudinit](https://cloudinit.readt
 ```
 ./samutev.sh -h
 Usage:
-    ./samutev.sh -h       # Display this help message.
-    ./samutev.sh -n <VM>  # new <VM> with masterless minion
-    ./samutev.sh -s <VM>  # new <VM> with minion and salt master. FIRST vm=saltmaster. minimum 2 vm's
-    ./samutev.sh -d <VM>  # delete <VM>
-    ./samutev.sh -l       # list   VM's
+    ./samutev.sh -h          # Display this help message.
+    ./samutev.sh -n <VM>     # new <VM> with masterless minion
+    ./samutev.sh -s <VM>     # new <VM> with minion and salt master. FIRST vm=saltmaster. minimum 2 vm's
+    ./samutev.sh -d <VM>     # delete <VM>
+    ./samutev.sh -l          # list   VM's
 
 Examples:
     # --- masterless minions
@@ -42,6 +47,6 @@ Examples:
     ./samutev.sh -s 'salt-master1:c2:m2:d6 testvm1'
     
     # --- delete test vm's
-    ./samutev.sh -d  testvm                       delaunch/delete testvm
-    ./samutev.sh -d 'testvm1 testvm2 testvm3'     delaunch/delete multiple testvm's
+    ./samutev.sh -d  testvm                     # delaunch/delete testvm
+    ./samutev.sh -d 'testvm1 testvm2 testvm3'   # delaunch/delete multiple testvm's
 ```
