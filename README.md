@@ -4,7 +4,8 @@
     - [1.1. requirements](#11-requirements)
     - [1.2. configuration](#12-configuration)
     - [1.3. usage](#13-usage)
-    - [1.4. vmware vm settings](#14-vmware-vm-settings)
+    - [1.4. vmware-vm settings](#14-vmware-vm-settings)
+    - [1.5. some details](#15-some-details)
 
 <!-- /TOC -->
 
@@ -13,13 +14,13 @@
 script to deploy quickly local test vm's using multipass.
 test-vms can be deployed either as masterless minion or as a master with minions.
 
-## 2. requirements
+## 1.1. requirements
 - multipass  
   (`apt install snapd; snap install multipass`)
 - a salt-repo-base-directory with cloned repos `salt-states` and `salt-pillars` of your project inside
 - internet connection (for things like package install)
 
-## 3. configuration
+## 1.2. configuration
 
 in `samutev.conf` customize these settings to your need:
 1. `salt_base=""`
@@ -30,7 +31,7 @@ _Second_ setting is used to deploy the ssh-pub-key to each launchend vm to `root
 
 Further, in `samutev.conf` you can customize [cloudinit](https://cloudinit.readthedocs.io/en/latest/) to bootstrap the vms.
 
-## 4. usage
+## 1.3. usage
 ```
 ./samutev.sh -h
 Usage:
@@ -62,6 +63,17 @@ Examples:
     ./samutev.sh -d 'testvm1 testvm2 testvm3'   # delaunch/delete multiple testvm's
 ```
 
-## 5. vmware vm settings
+## 1.4. vmware-vm settings
 Folgende Settings sind für eine VMware-VM erforderlich:
 ![settings vmware-vm](vmware_setting.png)
+
+## 1.5. some details
+In the configured `$salt_base` (`samutev.conf`) two directories will be created, if not already there:
+- `localstore`  
+   configured as `file_roots`  
+   place to put states or binaries - outside of git repos
+- `salt-dev-pillars/devpillars.sls`  
+   configured as `pillar_roots`
+   place to put you dev-pillars - outside of repos
+
+Both directories will be available either to the salt master or tom asterless minions directly 
