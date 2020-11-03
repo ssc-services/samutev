@@ -11,8 +11,11 @@
 
 # 1. samutev: Salt Multipass Test Vm's
 
-script to deploy quickly local test vm's using multipass.
-test-vms can be deployed either as masterless minion or as a master with minions.
+samutev helps you to deploy quickly local test vm's using multipass.
+
+Test-vm's can be deployed either as masterless minion or as a master with minions.  
+The resulting test-vm's are preconfigured with working saltstack.  
+Inside the test-vm's the salt directories are mapped to /srv/salt/*  
 
 ## 1.1. requirements
 - a [salt-repo-base-directory (salt_base)](configuration) with cloned repos `salt-states` and `salt-pillars` of your project inside
@@ -23,7 +26,9 @@ test-vms can be deployed either as masterless minion or as a master with minions
 
 ## 1.2. configuration
 
-in `samutev.conf` customize these settings to your need:
+If you are working first time with samutev, do once `cp samutev.conf.template samutev.conf`
+
+In `samutev.conf` customize these settings to your need:
 1. `salt_base=""`
 2. `my_ssh_pub_key=""`
 
@@ -31,6 +36,8 @@ _First_ setting should be the directory of your salt project, where salt-states 
 _Second_ setting is used to deploy the ssh-pub-key to each launchend vm to `root` and to the normal user `user`. So you do `ssh root@<vm-ip>` or `ssh user@<vm-ip>`
 
 Further, in `samutev.conf` you can customize [cloudinit](https://cloudinit.readthedocs.io/en/latest/) to bootstrap the vms.
+
+
 
 ## 1.3. usage
 ```
