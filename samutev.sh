@@ -248,15 +248,17 @@ if [ ! -z ${mVMs_2_CREATE+x} ]; then
   NEW_MASTER_IP=$(multipass info ${MASTER%%:*}|grep IPv4|awk -F: '{print $2}'|xargs)
   #echo NEW_MASTER_IP=$NEW_MASTER_IP
   create_test_VMs minion "${MINION}" "$NEW_MASTER_IP"
-  ssh -o StrictHostKeyChecking=no root@$NEW_MASTER_IP 'salt-key -A -y; salt-key -L'
+  ssh -o StrictHostKeyChecking=no root@$NEW_MASTER_IP 'salt-key -A -y; echo; salt-key -L'
   
   time_end=$(date +%s)
 	alltogether=$(date -d "0 $time_end seconds - $time_start seconds" +'%M:%S')
+  echo
 	echo "alltogether: $alltogether min."  
 
   echo
-  echo "Now you start:"
+  echo "READY to go:"
   echo "    ssh root@$NEW_MASTER_IP"
+  echo "    salt '*' test.ping"
   echo
 fi
 
