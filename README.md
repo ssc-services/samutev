@@ -73,7 +73,7 @@ Examples:
 
 ## 1.4. vmware-vm settings
 Folgende Settings sind für eine VMware-VM erforderlich:
-![settings vmware-vm](vmware_setting.png)
+![settings vmware-vm](images/vmware_setting.png)
 
 ## 1.5. some details
 In the configured `$salt_base` (`samutev.conf`) two directories will be created, if not already there:
