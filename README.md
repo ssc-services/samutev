@@ -6,6 +6,8 @@
     - [1.3. usage](#13-usage)
     - [1.4. vmware-vm settings](#14-vmware-vm-settings)
     - [1.5. some details](#15-some-details)
+        - [1.5.1. directories](#151-directories)
+        - [1.5.2. performance](#152-performance)
 
 <!-- /TOC -->
 
@@ -76,10 +78,22 @@ Folgende Settings sind für eine VMware-VM erforderlich:
 ![settings vmware-vm](images/vmware_setting.png)
 
 ## 1.5. some details
+
+### 1.5.1. directories
 In the configured `$salt_base` (`samutev.conf`) two directories will be created, if not already there:
 - `localstore/`  -   configured as `file_roots`  
    place to put states or binaries - outside of git repos
 - `salt-dev-pillars/devpillars.sls`  -    configured as `pillar_roots`  
    place to put you dev-pillars - outside of git repos
 
-Both directories will be available either to the salt master or tom asterless minions directly 
+Both directories will be available either to the salt master or tom asterless minions directly
+
+
+### 1.5.2. performance
+some meassured times, create 4 vm's, 1 salt-master and 3 minions:  
+`samutev.sh -s "project-master project-app project-db project-web"`  
+
+environment | time
+------------|------
+vm Testcluster (4GB RAM)| 10:49 min
+x390 (16GB)| 04:27 min
