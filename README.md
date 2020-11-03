@@ -15,9 +15,10 @@ script to deploy quickly local test vm's using multipass.
 test-vms can be deployed either as masterless minion or as a master with minions.
 
 ## 1.1. requirements
-- multipass  
-  (`apt install snapd; snap install multipass`)
-- a salt-repo-base-directory with cloned repos `salt-states` and `salt-pillars` of your project inside
+- a [salt-repo-base-directory (salt_base)](configuration) with cloned repos `salt-states` and `salt-pillars` of your project inside
+- multipass (`apt install snapd; snap install multipass`)
+- enough place for created vm-disks in `/var`
+- enough memory forthe vm's - according to application needs
 - internet connection (for things like package install)
 
 ## 1.2. configuration
@@ -69,11 +70,9 @@ Folgende Settings sind für eine VMware-VM erforderlich:
 
 ## 1.5. some details
 In the configured `$salt_base` (`samutev.conf`) two directories will be created, if not already there:
-- `localstore`  
-   configured as `file_roots`  
+- `localstore/`  -   configured as `file_roots`  
    place to put states or binaries - outside of git repos
-- `salt-dev-pillars/devpillars.sls`  
-   configured as `pillar_roots`
-   place to put you dev-pillars - outside of repos
+- `salt-dev-pillars/devpillars.sls`  -    configured as `pillar_roots`  
+   place to put you dev-pillars - outside of git repos
 
 Both directories will be available either to the salt master or tom asterless minions directly 
