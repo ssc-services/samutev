@@ -7,26 +7,46 @@
 # 2020-11-18 TS
 # 2021-02-10 TS added first poc for gcp capability
 
-# default provide is multipass
+# default provider is multipass
 PROV=${PROVIDER:-multipass}
 PROV=${PROV,,}
+
+case "${PROV}" in
+  multipass | gcp) ;;
+  *)
+    echo
+    echo " unsupported PROVIDER=\"${PROVIDER}\" - valid values are: multipass, gcp"
+    echo
+    exit 22
+    ;;
+esac
+
+is_multipass() { [ "${PROV}" = "multipass" ]; }
 
 # set default values for resource settings (applies to help text and code)
 C_DEFAULT=2
 M_DEFAULT=1
 # gcp image minimum is 10G
 GCP_MINIMUM_DISK=10
-echo "${PROV}" | grep -q '^multipass$' && D_DEFAULT=4 || D_DEFAULT=${GCP_MINIMUM_DISK}
+if is_multipass; then D_DEFAULT=4; else D_DEFAULT=${GCP_MINIMUM_DISK}; fi
+
+# timeouts in seconds for the wait loops
+WAIT_SSH_TIMEOUT=600
+WAIT_CLOUDINIT_TIMEOUT=900
+WAIT_MINIONS_TIMEOUT=600
+
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
 
 scriptpath=$(readlink -f "${0}")
 
-# shellcheck source=samutev.conf.template
-source "${scriptpath%.*}".conf
-
 # defaults for settings introduced after a conf file was first created
+# they have to be set before sourcing the conf, because the CLOUDINIT_* strings in there use them
 : "${salt_version:=3006.28}"
 : "${salt_state_repo:=salt-states}"
 : "${salt_pillar_repo:=salt-pillars}"
+
+# shellcheck source=samutev.conf.template
+source "${scriptpath%.*}".conf
 
 if [ ! -d "$salt_base" ]; then
   echo
@@ -84,46 +104,97 @@ ca_certs:
 $(printf %s "$CLOUDINIT_ca_certs")"
 fi
 
-# MEMORY_GB filter is somehow not working -> resort to grep...
-echo "${PROV}" | grep -q '^multipass$' || GCP_DEFAULT=$(gcloud compute machine-types list --filter="CPUS=${C_DEFAULT} AND zone=${DEFAULT_GCP_ZONE}" 2>&1 | grep "$(printf %.2f ${M_DEFAULT} | sed 's@,@.@g')"$ | awk '{ print $1 }')
-
-if [ "${PROV}" != "multipass" ]; then
-  echo "$GCP_DEFAULT" | sed '/^$/d' | wc -c | grep -q '^0$' && echo "WARNING: Invalid default compute resource values for gcp, falling back to '${FALLBACK_GCP_MACH_TYPE}'."
-  echo "$GCP_DEFAULT" | sed '/^$/d' | wc -c | grep -q '^0$' && GCP_DEFAULT=${FALLBACK_GCP_MACH_TYPE}
+# shellcheck disable=SC2154
+if [ -z "$my_ssh_pub_key" ]; then
+  if is_multipass; then
+    echo "WARNING: my_ssh_pub_key is not configured in samutev.conf - ssh into the vms will not work (multipass shell/exec still does)."
+  else
+    echo
+    echo " configured my_ssh_pub_key is empty!"
+    echo " provider $PROV needs it to reach the vms via ssh"
+    echo
+    exit 25
+  fi
 fi
 
-echo "${PROV}" | grep -q '^multipass$' && MAIN_DEP=multipass || MAIN_DEP=google-cloud-sdk
-echo "${PROV}" | grep -q '^multipass$' && SNAP_PARA="" || SNAP_PARA=" --classic\n Run 'gcloud init' afterwards"
+if is_multipass; then
+  MAIN_DEP=multipass
+  INSTALL_HINT="snap install multipass"
+else
+  MAIN_DEP=gcloud
+  INSTALL_HINT="snap install google-cloud-sdk --classic\n Run 'gcloud init' afterwards"
+fi
 
-snap list ${MAIN_DEP} >/dev/null 2>&1
-RET=$?
-if [ ${RET} -ne 0 ]; then
+if ! command -v "${MAIN_DEP}" >/dev/null 2>&1; then
   echo
   echo " please install ${MAIN_DEP} to use samutev with provider $PROV"
-  echo -e " =>  snap install ${MAIN_DEP}${SNAP_PARA}"
+  echo -e " =>  ${INSTALL_HINT}"
   echo
   exit 42
 fi
 
 # TBD check that gcloud init was done
 
-if [ "${PROV}" != "multipass" ] && [ "$(apt list --installed 2>&1| grep -c -e nfs-kernel-server -e autossh)" != "2" ]; then
-  echo
-  echo " please install nfs-kernel-server and autossh to use samutev with provider $PROV"
-  echo " =>  apt install -y nfs-kernel-server portmap autossh"
-  echo
-  exit 255
+if ! is_multipass; then
+  if ! command -v autossh >/dev/null 2>&1 || ! dpkg-query -W -f='${Status}' nfs-kernel-server 2>/dev/null | grep -q "install ok installed"; then
+    echo
+    echo " please install nfs-kernel-server and autossh to use samutev with provider $PROV"
+    echo " =>  apt install -y nfs-kernel-server portmap autossh"
+    echo
+    exit 255
+  fi
 fi
 
-# default value for multipass, latest LTS, currently: "focal"
-# default value for gcp, latest LTS, currently *hardcoded* below to focal,minimal,lts -> "ubuntu-minimal-2004-lts"
-echo "${PROV}" | grep -q '^multipass$' && \
- CODENAME_OF_LTS=$(multipass find | grep LTS | grep lts | awk '{ print $2 }' | sed 's@,@\n@g' | grep -v lts | tail -n1) \
- || \
- CODENAME_OF_LTS=$(gcloud compute images list --filter="family=ubuntu" | grep lts | grep focal | grep minimal | awk '{ print $3}')
+# multipass: one line per Ubuntu LTS image: "<version> <codename> <1 if aliased to lts, else 0>"
+function multipass_lts_images() {
+  multipass find --format csv 2>/dev/null | awk -F, '
+    NR > 1 && $4 == "Ubuntu" && $5 ~ /LTS/ {
+      codename = ""; lts = 0
+      n = split($3, aliases, ";")
+      for (i = 1; i <= n; i++) {
+        if (aliases[i] == "lts") lts = 1
+        else if (aliases[i] != "ubuntu" && codename == "") codename = aliases[i]
+      }
+      print $1, codename, lts
+    }'
+}
+
+# gcp: one line per Ubuntu minimal LTS image family (amd64), oldest first
+function gcp_lts_families() {
+  gcloud compute images list --filter="family~^ubuntu-minimal-[0-9]+-lts" --format="value(family)" 2>/dev/null | grep -v arm64 | sort -uV
+}
+
+# resolve a release (version, codename, gcp family or "lts") to
+# IMAGE_LAUNCH (what is passed to the provider), IMAGE_CODE (e.g. 24.04) and IMAGE_CODENAME (e.g. noble)
+function resolve_image() {
+  local req=${1:-lts} line fam
+  IMAGE_LAUNCH="" IMAGE_CODE="" IMAGE_CODENAME=""
+  if is_multipass; then
+    line=$(multipass_lts_images | awk -v r="$req" '$1 == r || $2 == r || (r == "lts" && $3 == 1) { print; exit }')
+    [ -z "$line" ] && return 1
+    read -r IMAGE_CODE IMAGE_CODENAME _ <<< "$line"
+    IMAGE_LAUNCH=$IMAGE_CODE
+  else
+    if [ "$req" = "lts" ]; then
+      fam=$(gcp_lts_families | tail -n1)
+    else
+      fam=$(gcp_lts_families | awk -F- -v r="$req" -v v="${req//./}" '$0 == r || $3 == v { f = $0 } END { if (f) print f }')
+    fi
+    [ -z "$fam" ] && return 1
+    IMAGE_LAUNCH=$fam
+    IMAGE_CODE=$(echo "$fam" | awk -F- '{ print substr($3, 1, 2) "." substr($3, 3, 2) }')
+    IMAGE_CODENAME=$(gcloud compute images describe-from-family "$fam" --project=ubuntu-os-cloud --format="value(name)" 2>/dev/null | awk -F- '{ print $4 }')
+  fi
+}
 
 function help() {
+  local scriptname lts_alias
   scriptname="$(basename "${0}")"
+  if resolve_image lts; then
+    if is_multipass; then lts_alias=$IMAGE_CODENAME; else lts_alias=$IMAGE_LAUNCH; fi
+  else
+    lts_alias="<unknown>"
+  fi
   echo "Usage:"
   echo "  ${scriptname} -h                        display this help message"
   echo "  ${scriptname} [-r <release>] -n <VM>    new    <VM> with masterless minion"
@@ -131,11 +202,13 @@ function help() {
   echo "  ${scriptname} -d <VM>                   delete <VM>"
   echo "  ${scriptname} -l                        list vms"
   echo
-  echo "                                         <release>: default is 'lts' aliased to '${CODENAME_OF_LTS}'"
+  echo "                                         <release>: default is 'lts' aliased to '${lts_alias}'"
   echo "                                         Other available options are:"
-  if echo "${PROV}" | grep -q '^multipass$'; then \
-  multipass find | grep LTS | awk '{ print $1" (or "$2")" }' | sed 's@,@ or @g' | sed 's@^@                                           - @g' | sed 's@daily:@@g' ;else \
-  gcloud compute images list --filter="family=ubuntu" | grep -e lts | grep minimal | awk '{ print $3}' | sed 's@^@                                           - @g';fi
+  if is_multipass; then
+    multipass_lts_images | awk '{ printf "                                           - %s (or %s%s)\n", $1, $2, ($3 == 1 ? " or lts" : "") }'
+  else
+    gcp_lts_families | sed 's@^@                                           - @g'
+  fi
   echo
   echo "Examples:"
   echo "  ${scriptname} -n  testvm                                 launch new testvm            as masterless minion"
@@ -157,11 +230,7 @@ function help() {
 }
 
 # Parse options
-#PARAMS=""
-
-IMAGE=""
-IMAGE_INFO=""
-IMAGE_CODE=""
+IMAGE_REQ=""
 unset MasterlessVMs_2_CREATE MasterVMs_2_CREATE VMs_2_DELETE
 while (("$#")); do
   case "$1" in
@@ -203,116 +272,178 @@ while (("$#")); do
     fi
     ;;
   -l | --list)
-    if echo "${PROV}" | grep -q '^multipass$'; then \
-    multipass list; else \
-    gcloud compute instances list; fi
+    if is_multipass; then multipass list; else gcloud compute instances list; fi
     shift
     ;;
   -r)
     if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-      IMAGE="$2"
-      echo "${PROV}" | grep -q '^multipass$' && VALID_IMAGE=$(multipass find | grep LTS | grep -c "${IMAGE}" | grep -q '^0$' && echo not found || echo found) ||\
-      VALID_IMAGE=$(gcloud compute images list --filter="family=ubuntu" | grep -e lts | grep minimal | awk '{ print $3}' | grep -c "${IMAGE}" | grep -q '^0$' && echo not found || echo found)
-
-      if [ "${VALID_IMAGE}" == "not found" ]; then
-        echo "Error: Argument '${IMAGE}' for $1 is invalid" >&2
-        exit 2
-      fi
+      IMAGE_REQ="$2"
       shift 2
     else
       echo "Error: Argument for $1 is missing" >&2
       exit 1
     fi
     ;;
-  --* | -*=) # unsupported flags
+  -*) # unsupported flags
     echo "Error: Unsupported flag $1" >&2
     echo
     help
     exit 1
     ;;
-  *) # preserve positional arguments
-    #PARAMS="$PARAMS $1"
-    #shift
+  *)
+    echo "Error: Unexpected argument $1" >&2
+    echo
     help
-    exit 0
+    exit 1
     ;;
   esac
 done
 
-IMAGE=${IMAGE:-${CODENAME_OF_LTS}}
-IMAGE_INFO=" and image '${IMAGE}'"
-echo "${IMAGE}" | grep -c lts | grep -q '^1$' && IMAGE=${CODENAME_OF_LTS}
+# run a shell command as root inside a vm
+function vm_exec() {
+  local vm=$1 ip=$2
+  shift 2
+  if is_multipass; then
+    multipass exec "$vm" -- sudo bash -c "$*"
+  else
+    # shellcheck disable=SC2029
+    ssh "${SSH_OPTS[@]}" "root@${ip}" "bash -c $(printf %q "$*")"
+  fi
+}
 
-echo "${PROV}" | grep -q '^multipass$' && \
-IMAGE=$(multipass find | grep LTS | grep "${IMAGE}" | awk '{ print $2 }' | sed 's@,@\n@' | grep -v lts | head -n1) || \
-OS_CODENAME=$(gcloud compute images list --filter="family=ubuntu" | grep -e lts | grep minimal | grep "${IMAGE}" | awk '{ print $1 }' | awk -F- '{ print $4 }')
+function get_vm_ip() {
+  if is_multipass; then
+    multipass info "$1" --format csv 2>/dev/null | awk -F, 'NR == 2 { print $5 }'
+  else
+    gcloud compute instances describe "$1" --zone="${DEFAULT_GCP_ZONE}" --format="value(networkInterfaces[0].accessConfigs[0].natIP)" 2>/dev/null
+  fi
+}
 
-echo "${PROV}" | grep -q '^multipass$' && \
-IMAGE_CODE=$(multipass find | grep LTS | grep "${IMAGE}" | awk '{ print $1 }' | sed 's@daily:@@g') || \
-IMAGE_CODE=$(echo "$IMAGE" | awk -F- '{ split($3, chars, ""); print chars[1]chars[2]"."chars[3]chars[4] }')
+# usage: wait_for <timeout> <interval> <description> <command...>
+function wait_for() {
+  local timeout=$1 interval=$2 what=$3 start=$SECONDS
+  shift 3
+  until "$@"; do
+    if ((SECONDS - start >= timeout)); then
+      echo "ERROR: timed out after ${timeout}s waiting for ${what}" >&2
+      return 1
+    fi
+    echo "Waiting for ${what}..."
+    sleep "$interval"
+  done
+}
 
-# set positional arguments in their proper place
-#eval set -- "$PARAMS"
-#echo PARAMS=$PARAMS
+function print_total() {
+  local duration=$(($(date +%s) - $1))
+  printf 'alltogether: %02d:%02d min.\n' $((duration / 60)) $((duration % 60))
+}
+
+# gcp: export the salt dirs via nfs to localhost (reached by the vms through a reverse ssh tunnel)
+# the exports are shared by all samutev vms, so they are (re)written once and tagged "# samutev"
+function add_nfs_exports() {
+  local dir opts="localhost(insecure,rw,sync,no_subtree_check,no_root_squash)"
+  sudo cp -p /etc/exports /etc/exports.samutev-bak || return 1
+  sudo sed -i '/# samutev\( \|$\)/d' /etc/exports
+  for dir in "${SALT_DIRS[@]}"; do
+    printf '"%s" %s # samutev\n' "${salt_base}/${dir}" "$opts"
+  done | sudo tee -a /etc/exports >/dev/null
+  if sudo systemctl start nfs-kernel-server && sudo exportfs -ra; then
+    sudo rm -f /etc/exports.samutev-bak
+  else
+    echo "ERROR: activating nfs exports failed - restoring previous /etc/exports" >&2
+    sudo cp -p /etc/exports.samutev-bak /etc/exports
+    sudo exportfs -ra
+    return 1
+  fi
+}
+
+# gcp: remove the samutev nfs exports once no samutev tunnel is left
+function remove_nfs_exports_if_unused() {
+  pgrep -f -- "autossh .*-R 2049:localhost:2049" >/dev/null && return 0
+  grep -q '# samutev\( \|$\)' /etc/exports || return 0
+  sudo sed -i '/# samutev\( \|$\)/d' /etc/exports
+  sudo exportfs -ra
+}
+
+function mount_salt_dirs() {
+  local vm=$1 ip=$2 dir src dst rc=0
+  for dir in "${SALT_DIRS[@]}"; do
+    src="${salt_base}/${dir}"
+    dst="/srv/salt/${dir}"
+    vm_exec "$vm" "$ip" "mkdir -p $(printf %q "$dst")" || rc=1
+    if is_multipass; then
+      multipass mount "$src" "${vm}:${dst}" || rc=1
+    else
+      vm_exec "$vm" "$ip" "mount -t nfs -o proto=tcp localhost:$(printf %q "$src") $(printf %q "$dst")" || rc=1
+    fi
+  done
+  [ $rc -eq 0 ] || echo "WARNING: not all salt directories could be mounted into ${vm}" >&2
+  return $rc
+}
+
+TMP_CLOUDINIT=""
+# shellcheck disable=SC2317
+function cleanup() { [ -n "$TMP_CLOUDINIT" ] && rm -f "$TMP_CLOUDINIT"; }
+trap cleanup EXIT
+
+# number of vms successfully launched by the last create_test_VMs call
+LAUNCHED_VMS=0
 
 function create_test_VMs() {
   # TBD before doing anything: check all names whether they exist already (shared project!)
-  TYPE=$1
-  VMs="$2"
-  if [ "xxx${3}xxx" != "xxxxxx" ]; then MASTER_IP="$3"; fi
+  local TYPE=$1 VMs=$2 MASTER_IP=$3 body failed=0
+  local VMinput VM VMIP i opts aCPU aMEM aDISK CPU MEM DISK GCP_MACH_TYPE RET
+  LAUNCHED_VMS=0
 
   # build needed cloudinit-file
+  # shellcheck disable=SC2154
   case $TYPE in
-  "masterless")
-    # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_masterless" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
-    ;;
-  "minion")
-    # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_minion" "$CLOUDINIT_3_user" | sed -e "s/xxxIPxxx/$MASTER_IP/" > tmp_cloudinit.$$
-    ;;
-  "master")
-    # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_master" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
-    ;;
+  "masterless") body=$CLOUDINIT_2_masterless ;;
+  "minion") body=$CLOUDINIT_2_minion ;;
+  "master") body=$CLOUDINIT_2_master ;;
   esac
 
+  # the multipass snap can only read non-hidden files below $HOME
+  if [ -z "$TMP_CLOUDINIT" ]; then
+    TMP_CLOUDINIT=$(mktemp "${HOME}/samutev-cloudinit.XXXXXX") || return 1
+  fi
   # switch cloud-init config as $RELEASE variables et al sadly seem to be not yet available in this cloudinit version
-  sed -i "s@VERSION_ID@$IMAGE_CODE@g" tmp_cloudinit.$$
-  if echo "${PROV}" | grep -q '^multipass$'; then sed -i "s@VERSION_CODENAME@$IMAGE@g" tmp_cloudinit.$$; else \
-  sed -i "s@VERSION_CODENAME@$OS_CODENAME@g" tmp_cloudinit.$$; fi
+  # shellcheck disable=SC2154
+  echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$body" "$CLOUDINIT_3_user" |
+    sed -e "s/xxxIPxxx/${MASTER_IP}/" -e "s@VERSION_ID@${IMAGE_CODE}@g" -e "s@VERSION_CODENAME@${IMAGE_CODENAME}@g" > "$TMP_CLOUDINIT"
 
-  AUTOSSH_MPORT=8000
   # create VMs
   for VMinput in $VMs; do
     SECONDS=0
-    unset aCPU CPU aMEM MEM aDISK DISK
-    VM="${VMinput//:*/}"
-    if echo "$VMinput" | grep -q :; then
-      # shellcheck disable=SC2001
-      for i in $(echo "${VMinput#*:}" | sed -e "s/:/ /g"); do
+    aCPU="" aMEM="" aDISK="" VMIP=""
+    VM="${VMinput%%:*}"
+    if [[ $VMinput == *:* ]]; then
+      IFS=: read -r -a opts <<< "${VMinput#*:}"
+      for i in "${opts[@]}"; do
         case $i in
-        c*)
-          aCPU=${i/c/}
-          ;;
-        m*)
-          aMEM=${i/m/}
-          ;;
-        d*)
-          aDISK=${i/d/}
-          ;;
+        c*) aCPU=${i#c} ;;
+        m*) aMEM=${i#m} ;;
+        d*) aDISK=${i#d} ;;
         esac
       done
     fi
-
     CPU=${aCPU:-$C_DEFAULT}
     MEM=${aMEM:-$M_DEFAULT}
     DISK=${aDISK:-$D_DEFAULT}
 
-    if [ "${PROV}" != "multipass" ]; then
-      GCP_MACH_TYPE=$(gcloud compute machine-types list --filter="CPUS=${CPU} AND zone=${DEFAULT_GCP_ZONE}" 2>&1 | grep "$(printf %.2f "${MEM}" | sed 's@,@.@g')"$ | awk '{ print $1 }')
-      echo "$GCP_MACH_TYPE" | sed '/^$/d' | wc -c | grep -q '^0$' && echo "WARNING: Invalid compute resource values for gcp (VM '$VM'), falling back to '${FALLBACK_GCP_MACH_TYPE}'."
-      echo "$GCP_MACH_TYPE" | sed '/^$/d' | wc -c | grep -q '^0$' && GCP_MACH_TYPE=${FALLBACK_GCP_MACH_TYPE}
+    if ! [[ $CPU =~ ^[0-9]+$ && $MEM =~ ^[0-9]+([.][0-9]+)?$ && $DISK =~ ^[0-9]+$ ]]; then
+      echo "ERROR: invalid resource settings in '${VMinput}' (expected e.g. ${VM}:c2:m1:d${D_DEFAULT}) - skipping" >&2
+      failed=1
+      continue
+    fi
+
+    if ! is_multipass; then
+      GCP_MACH_TYPE=$(gcloud compute machine-types list --filter="CPUS=${CPU} AND zone=${DEFAULT_GCP_ZONE}" 2>/dev/null |
+        awk -v m="$(awk -v m="$MEM" 'BEGIN { printf "%.2f", m }')" '$NF == m { print $1; exit }')
+      if [ -z "$GCP_MACH_TYPE" ]; then
+        echo "WARNING: Invalid compute resource values for gcp (VM '$VM'), falling back to '${FALLBACK_GCP_MACH_TYPE}'."
+        GCP_MACH_TYPE=${FALLBACK_GCP_MACH_TYPE}
+      fi
       if [ "$DISK" -lt ${GCP_MINIMUM_DISK} ]; then
         echo "WARNING: Disk size '$DISK' (VM '$VM') is below minimum of '${GCP_MINIMUM_DISK}' (for gcp) using '${GCP_MINIMUM_DISK}' instead"
         DISK=${GCP_MINIMUM_DISK}
@@ -320,190 +451,181 @@ function create_test_VMs() {
     fi
 
     echo "launching ${VM} ($TYPE with cpu=$CPU mem=${MEM}G disk=${DISK}G${IMAGE_INFO})"
-    if echo "${PROV}" | grep -q '^multipass$'; then \
-    multipass launch --cpus "${CPU}" --disk "${DISK}"G --memory "${MEM}"G --name "${VM}" --cloud-init tmp_cloudinit.$$ "${IMAGE}"; else \
-    gcloud compute instances create "${VM}" --zone="${DEFAULT_GCP_ZONE}" --machine-type="$GCP_MACH_TYPE" --image-project=ubuntu-os-cloud --image-family="${IMAGE}" --boot-disk-type=pd-standard --boot-disk-size="${DISK}GB" --metadata-from-file user-data=tmp_cloudinit.$$; fi
+    if is_multipass; then
+      multipass launch --cpus "${CPU}" --disk "${DISK}"G --memory "${MEM}"G --name "${VM}" --cloud-init "$TMP_CLOUDINIT" "${IMAGE_LAUNCH}"
+    else
+      gcloud compute instances create "${VM}" --zone="${DEFAULT_GCP_ZONE}" --machine-type="$GCP_MACH_TYPE" --image-project=ubuntu-os-cloud --image-family="${IMAGE_LAUNCH}" --boot-disk-type=pd-standard --boot-disk-size="${DISK}GB" --metadata-from-file user-data="$TMP_CLOUDINIT"
+    fi
     RET=$?
+    if [ $RET -ne 0 ]; then
+      echo "ERROR: launching ${VM} failed (exit code ${RET}) - skipping its setup" >&2
+      echo
+      failed=1
+      continue
+    fi
+
     if [ "$TYPE" != "minion" ]; then
-      if [ "${PROV}" != "multipass" ]; then
-        VMIP=$(gcloud compute instances list --filter="NAME=$VM" | awk '{ print $5 }' | grep -v IP)
-        until ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VMIP}" whoami 2>/dev/null; do echo "Waiting for vm to be ready..." && sleep 10; done
-        EXEC_CMD_PREFIX="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VMIP}"
-
-        if [ $RET = 0 ]; then
-          # nfs exports
-          # backup
-          sudo cp -p /etc/exports{,.$$}
-          # remove pre-existing entries for $VM
-          sudo sed -i "/^.*# samutev .* $VM\$/d" /etc/exports
-          # add new exports
-          {
-            echo "${salt_base}/${salt_state_repo}  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
-            echo "${salt_base}/${salt_pillar_repo} localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
-            echo "${salt_base}/localstore  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
-            echo "${salt_base}/salt-dev-pillars  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
-          } >> /tmp/exports.$$
-
-          # In a masterless scenario this is executed multiple times. Adding the same export >1 time makes NFS fail -> do it only once
-          grep -q "${salt_base}/${salt_state_repo}" /etc/exports || sudo bash -c "cat /tmp/exports.$$ >> /etc/exports"
-          # set active and remove backup or revert -> TBD terminate (and cleanup?) here when export mgmt fails
-          # TBD why does exportfs -a (instead of restart, which would be better) doesn't remove removed exports?
-          if sudo systemctl restart nfs-kernel-server; then sudo rm -f /etc/exports.$$; else sudo cp -p /etc/exports.$$ /etc/exports; fi
+      if ! is_multipass; then
+        VMIP=$(get_vm_ip "$VM")
+        if [ -z "$VMIP" ] || ! wait_for "$WAIT_SSH_TIMEOUT" 10 "ssh on ${VM} (${VMIP})" ssh "${SSH_OPTS[@]}" -o BatchMode=yes "root@${VMIP}" true; then
+          echo "ERROR: ${VM} is not reachable via ssh - skipping its setup" >&2
+          failed=1
+          continue
         fi
-      else
-        EXEC_CMD_PREFIX="multipass exec ${VM}"
+        add_nfs_exports || failed=1
+        autossh -M 0 -f -N -R 2049:localhost:2049 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "${SSH_OPTS[@]}" "root@${VMIP}"
+        if ! vm_exec "$VM" "$VMIP" "timeout ${WAIT_CLOUDINIT_TIMEOUT} bash -c 'until [ -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish...; sleep 5; done'"; then
+          echo "ERROR: cloud-init on ${VM} did not finish within ${WAIT_CLOUDINIT_TIMEOUT}s - skipping its setup" >&2
+          failed=1
+          continue
+        fi
       fi
-      case $TYPE in
-      "masterless")
-        echo "${PROV}" | grep -q '^multipass$' || autossh -M $AUTOSSH_MPORT -f -N -R 2049:localhost:2049 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VMIP}"
-        AUTOSSH_MPORT=$((AUTOSSH_MPORT+2))
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_state_repo}"
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_pillar_repo}"
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_state_repo}"        "${VM}":/srv/salt/"${salt_state_repo}"; else \
-        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_state_repo}\" /srv/salt/${salt_state_repo}"; fi
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_pillar_repo}"      "${VM}":/srv/salt/"${salt_pillar_repo}"; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_pillar_repo}\" /srv/salt/${salt_pillar_repo}"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/localstore
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/localstore         "${VM}":/srv/salt/localstore; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/localstore /srv/salt/localstore"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-dev-pillars
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-dev-pillars   "${VM}":/srv/salt/salt-dev-pillars; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-dev-pillars /srv/salt/salt-dev-pillars"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo systemctl restart salt-minion
-        ;;
-      "minion")
-        ${EXEC_CMD_PREFIX} --                         sudo systemctl restart salt-minion
-        ;;
-      "master")
-        echo "${PROV}" | grep -q '^multipass$' || autossh -M $AUTOSSH_MPORT -f -N -R 2049:localhost:2049 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VMIP}"
-
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_state_repo}"
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_pillar_repo}"
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_state_repo}"       "${VM}":/srv/salt/"${salt_state_repo}"; else \
-        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_state_repo}\" /srv/salt/${salt_state_repo}"; fi
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_pillar_repo}"       "${VM}":/srv/salt/"${salt_pillar_repo}"; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_pillar_repo}\" /srv/salt/${salt_pillar_repo}"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/localstore
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/localstore         "${VM}":/srv/salt/localstore; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/localstore /srv/salt/localstore"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-dev-pillars
-
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-dev-pillars   "${VM}":/srv/salt/salt-dev-pillars; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-dev-pillars /srv/salt/salt-dev-pillars"; fi
-
-        ${EXEC_CMD_PREFIX} --                         sudo systemctl restart salt-master
-        ;;
-      esac
+      mount_salt_dirs "$VM" "$VMIP" || failed=1
+      if [ "$TYPE" = "master" ]; then
+        vm_exec "$VM" "$VMIP" "systemctl restart salt-master" || failed=1
+      else
+        vm_exec "$VM" "$VMIP" "systemctl restart salt-minion" || failed=1
+      fi
       echo
     fi
 
-    if echo "${PROV}" | grep -q '^multipass$'; then multipass info "${VM}"; else \
-    gcloud compute instances describe "${VM}" | grep -e ^name -e natIP -e diskSize -e ubuntu-os-cloud | sed 's@^name:@a_name:@g' | sed 's@^  - https.*licenses/@OS: @g' | sed 's@^ *@@g' | sort | sed 's@^a_@@g'; fi
-    duration=$SECONDS
-    echo "launched  ${VM} in $((duration / 60)) minutes and $((duration % 60)) seconds."
+    LAUNCHED_VMS=$((LAUNCHED_VMS + 1))
+    if is_multipass; then
+      multipass info "${VM}"
+    else
+      gcloud compute instances describe "${VM}" --zone="${DEFAULT_GCP_ZONE}" | grep -e ^name -e natIP -e diskSize -e ubuntu-os-cloud | sed 's@^name:@a_name:@g' | sed 's@^  - https.*licenses/@OS: @g' | sed 's@^ *@@g' | sort | sed 's@^a_@@g'
+    fi
+    echo "launched  ${VM} in $((SECONDS / 60)) minutes and $((SECONDS % 60)) seconds."
     echo
   done
-  rm -f tmp_cloudinit.$$
   echo
+  return $failed
+}
+
+# wait until <count> minion keys have shown up on the master, then accept them
+function accept_minion_keys() {
+  local master_vm=$1 master_ip=$2 count=$3 script
+  # the script runs on the master -> only the timeout and count are expanded locally
+  # shellcheck disable=SC2016
+  script='end=$((SECONDS + '"${WAIT_MINIONS_TIMEOUT}"'))
+while [ "$(find /etc/salt/pki/master/minions_pre /etc/salt/pki/master/minions -type f 2>/dev/null | wc -l)" -lt '"${count}"' ]; do
+  if [ "$SECONDS" -ge "$end" ]; then
+    echo "ERROR: timed out after '"${WAIT_MINIONS_TIMEOUT}"'s waiting for '"${count}"' minion key(s)" >&2
+    salt-key -L
+    exit 1
+  fi
+  echo "Waiting for minions..."
+  sleep 5
+done
+salt-key -A -y
+echo
+salt-key -L'
+  vm_exec "$master_vm" "$master_ip" "$script"
 }
 
 function delete_and_purge_VMs() {
-  # TBD cleanup /etc/exports when using gcp (upon recreation there is a cleanup -> so low prio for now)
+  local VMin VM VMIP time_start
   time_start=$(date +%s)
   for VMin in ${1}; do
     SECONDS=0
     VM=${VMin%%:*}
     echo "delaunching $VM"
     echo
-    if echo "${PROV}" | grep -q '^multipass$'; then multipass delete "${VM}"; else \
-    gcloud compute instances delete -q --delete-disks=all "${VM}"; fi
-    if [ "${PROV}" != "multipass" ]; then
-      killall autossh > /dev/null 2>&1
-      sudo cp -p /etc/exports{,_preremove.$$}
-      sudo sed -i "/^.*# samutev .* $VM\$/d" /etc/exports
-      if sudo systemctl restart nfs-kernel-server; then sudo rm -f /etc/exports_preremove.$$; else sudo cp -p /etc/exports_preremove.$$ /etc/exports; fi
+    if is_multipass; then
+      multipass delete --purge "${VM}"
+    else
+      VMIP=$(get_vm_ip "$VM")
+      gcloud compute instances delete -q --delete-disks=all --zone="${DEFAULT_GCP_ZONE}" "${VM}"
+      # only stop the tunnel belonging to this vm
+      [ -n "$VMIP" ] && pkill -f -- "autossh .*root@${VMIP//./\\.}\$"
     fi
-    duration=$SECONDS
-    echo "delaunched  $VM in $((duration / 60)) minutes and $((duration % 60)) seconds."
+    echo "delaunched  $VM in $((SECONDS / 60)) minutes and $((SECONDS % 60)) seconds."
     echo
   done
-  echo "${PROV}" | grep -q '^multipass$' && multipass purge
-  time_end=$(date +%s)
-  alltogether=$(date -d "0 $time_end seconds - $time_start seconds" +'%M:%S')
-  echo "alltogether: $alltogether min."
+  is_multipass || remove_nfs_exports_if_unused
+  print_total "$time_start"
   echo
-  if echo "${PROV}" | grep -q '^multipass$'; then multipass list; else \
-  gcloud compute instances list; fi
+  if is_multipass; then multipass list; else gcloud compute instances list; fi
   echo
+}
+
+function print_tunnel_hint() {
+  is_multipass && return
+  # below shellcheck is disabled because pgrep ist not an alternative if you want to display the full command line (in contrast to information extraction)
+  # shellcheck disable=SC2009
+  echo -e "HINT: ssh tunnels are not maintained across reboots yet - re-establish them after reboot by running (foreach IP in <master IP or masterless minion IPs>):\n  $(ps -ef | grep '[a]utossh' | sed 's@^.*/autossh@autossh -f@g' | grep "root")"
 }
 
 # --- main
 # make sure there is no trailing / - important for some NFS export operations
-# below shellcheck disable is because the suggested alternative doesn't support regex for line end matching which is a requirement here
-# shellcheck disable=SC2001
-salt_base=$(echo "${salt_base}" | sed 's@/$@@g')
+salt_base=${salt_base%/}
+SALT_DIRS=("${salt_state_repo}" "${salt_pillar_repo}" localstore salt-dev-pillars)
 if [ ! -d "${salt_base}"/salt-dev-pillars ]; then mkdir "${salt_base}"/salt-dev-pillars; fi
 # shellcheck disable=SC2154
 if [ ! -f "${salt_base}"/salt-dev-pillars/top.sls ]; then echo "$DEVPILLARS_top" > "${salt_base}"/salt-dev-pillars/top.sls; fi
 if [ ! -f "${salt_base}"/salt-dev-pillars/devpillars.sls ]; then echo "$DEVPILLARS" > "${salt_base}"/salt-dev-pillars/devpillars.sls; fi
 if [ ! -d "${salt_base}"/localstore ]; then mkdir "${salt_base}"/localstore; fi
 
+RC=0
+
+if [ -n "${MasterlessVMs_2_CREATE+x}" ] || [ -n "${MasterVMs_2_CREATE+x}" ]; then
+  for repo in "${salt_state_repo}" "${salt_pillar_repo}"; do
+    if [ ! -d "${salt_base}/${repo}" ]; then
+      echo
+      echo " configured repo \"${salt_base}/${repo}\" not found!"
+      echo " please clone it there or adjust salt_state_repo / salt_pillar_repo in samutev.conf"
+      echo
+      exit 23
+    fi
+  done
+  if ! resolve_image "${IMAGE_REQ}"; then
+    echo "Error: release '${IMAGE_REQ:-lts}' is invalid or could not be resolved (see -h for available releases)" >&2
+    exit 2
+  fi
+  IMAGE_INFO=" and image '${IMAGE_LAUNCH}'"
+fi
+
 if [ -n "${MasterlessVMs_2_CREATE+x}" ]; then
   time_start=$(date +%s)
-  create_test_VMs masterless "${MasterlessVMs_2_CREATE}"
-  time_end=$(date +%s)
-  alltogether=$(date -d "0 $time_end seconds - $time_start seconds" +'%M:%S')
-  echo "alltogether: $alltogether min."
+  create_test_VMs masterless "${MasterlessVMs_2_CREATE}" || RC=3
+  print_total "$time_start"
   echo
-  # below shellcheck is disabled because pgrep ist not an alternative if you want to display the full command line (in contrast to information extraction)
-  # shellcheck disable=SC2009
-  echo "${PROV}" | grep -q '^multipass$' || \
-  echo -e "HINT: ssh tunnels are not maintained across reboots yet - re-establish them after reboot by running (foreach IP in <master IP or masterless minion IPs>):\n  $(ps -ef | grep '[a]utossh' | sed 's@^.*/autossh@autossh -f@g' | grep "root")"
+  print_tunnel_hint
 fi
 
 if [ -n "${MasterVMs_2_CREATE+x}" ]; then
   time_start=$(date +%s)
-  MASTER=$(echo "$MasterVMs_2_CREATE" | head -n1 | cut -d ' ' -f1)
-  MINION=$(echo "$MasterVMs_2_CREATE" | head -n1 | cut -d ' ' -f2-)
-  create_test_VMs master "${MASTER}"
-  echo "${PROV}" | grep -q '^multipass$' && NEW_MASTER_IP=$(multipass info "${MASTER%%:*}" | grep IPv4 | awk -F: '{print $2}' | xargs) || \
-  NEW_MASTER_IP=$(gcloud compute instances list --filter="NAME=$VM" | awk '{ print $5 }' | grep -v IP)
-  #echo NEW_MASTER_IP=$NEW_MASTER_IP
-  create_test_VMs minion "${MINION}" "$NEW_MASTER_IP"
+  read -r MASTER MINION <<< "$MasterVMs_2_CREATE"
+  MASTER_VM=${MASTER%%:*}
+  if ! create_test_VMs master "${MASTER}" || [ "$LAUNCHED_VMS" -eq 0 ]; then
+    echo "ERROR: salt master ${MASTER_VM} could not be set up - not launching the minions" >&2
+    exit 3
+  fi
+  NEW_MASTER_IP=$(get_vm_ip "${MASTER_VM}")
+  if [ -z "$NEW_MASTER_IP" ]; then
+    echo "ERROR: could not determine the ip of salt master ${MASTER_VM} - not launching the minions" >&2
+    exit 3
+  fi
+  create_test_VMs minion "${MINION}" "$NEW_MASTER_IP" || RC=3
 
-  MINION_CTR=$(for VMinput in ${MINION}; do VM="${VMinput//:*/}" ; echo "${VM}"; done | wc -l)
-  ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@"$NEW_MASTER_IP" 'while [ "$(find /etc/salt/pki/master/minions_pre/ -type f | wc -l)" != "'"${MINION_CTR}"'" ]; do echo Waiting for minions... && sleep 5; done; salt-key -A -y && echo && salt-key -L'
+  if [ "$LAUNCHED_VMS" -gt 0 ]; then
+    accept_minion_keys "${MASTER_VM}" "$NEW_MASTER_IP" "$LAUNCHED_VMS" || RC=3
+  fi
 
-  time_end=$(date +%s)
-  alltogether=$(date -d "0 $time_end seconds - $time_start seconds" +'%M:%S')
   echo
-  echo "alltogether: $alltogether min."
+  print_total "$time_start"
 
   echo
   echo "READY to go:"
   echo "    ssh root@$NEW_MASTER_IP"
+  is_multipass && echo "    (or: multipass shell ${MASTER_VM})"
   echo "    salt '*' test.ping"
   echo
-  # TBD improve this
-  # below shellcheck is disabled because pgrep ist not an alternative if you want to display the full command line (in contrast to information extraction)
-  # shellcheck disable=SC2009
-  echo "${PROV}" | grep -q '^multipass$' || \
-  echo -e "HINT: ssh tunnels are not maintained across reboots yet - re-establish them after reboot by running (foreach IP in <master IP or masterless minion IPs>):\n  $(ps -ef | grep '[a]utossh' | sed 's@^.*/autossh@autossh -f@g' | grep "root")"
+  print_tunnel_hint
 fi
 
 if [ -n "${VMs_2_DELETE+x}" ]; then
   delete_and_purge_VMs "$VMs_2_DELETE"
 fi
 
-# cleanup
-rm -f tmp_cloudinit.*
+exit $RC

@@ -21,7 +21,9 @@ keyboard:
   variant: de
 apt:
   sources:
-    saltrepokey:
+    salt.list:
+      source: |
+        deb [signed-by=\$KEY_FILE] https://packages.broadcom.com/artifactory/saltproject-deb/ stable main
       key: |
         -----BEGIN PGP PUBLIC KEY BLOCK-----
 
@@ -64,9 +66,6 @@ apt:
         4QVLffuw76FanTH6advqdWIqtlWPoAQcEkKf5CdmfT2ei2wX1QLatTs=
         =ZKPF
         -----END PGP PUBLIC KEY BLOCK-----
-    salt.list:
-      source: |
-        deb [ arch=amd64 ] https://packages.broadcom.com/artifactory/saltproject-deb/ stable main
   geoip: false
 package_update: true
 package_upgrade: false
@@ -94,6 +93,7 @@ write_files:
         base:
           - /srv/salt/salt-dev-pillars
           - /srv/salt/${salt_pillar_repo}
+      state_output: changes_id
   path: /etc/salt/master.d/master.conf
 "
 
@@ -119,6 +119,7 @@ write_files:
         base:
           - /srv/salt/salt-dev-pillars
           - /srv/salt/${salt_pillar_repo}
+      state_output: changes_id
   path: /etc/salt/minion.d/masterless_minion.conf
 "
 

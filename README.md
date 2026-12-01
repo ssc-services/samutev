@@ -25,7 +25,7 @@ Inside the test-vm's the salt directories are mapped to /srv/salt/*
 
 ## 1.1. requirements
 - a [salt-repo-base-directory ($salt_base)](#12-configuration) with cloned repos `salt-states` and `salt-pillars` of your project inside
-- __ubuntu__ 20.04
+- __ubuntu__ 22.04 or newer as host
 - __multipass__ (`apt install snapd; snap install multipass`)
 - enough __space__ for created vm-disks in `/var`
 - enough __memory__ for created vm's - according to application needs
@@ -82,11 +82,11 @@ Usage:
   ./samutev.sh -d <VM>                   delete <VM>
   ./samutev.sh -l                        list vms
 
-                                         <release>: default is 'lts' aliased to 'focal'
+                                         <release>: default is 'lts' aliased to 'resolute'
                                          Other available options are:
-                                           - 16.04 (or xenial)
-                                           - 18.04 (or bionic)
-                                           - 20.04 (or focal or lts)
+                                           - 22.04 (or jammy)
+                                           - 24.04 (or noble)
+                                           - 26.04 (or resolute or lts)
 
 Examples:
   ./samutev.sh -n  testvm                                 launch new testvm            as masterless minion
@@ -95,7 +95,7 @@ Examples:
                                                           with special settings for cpu, memory and disk:
                                                             - testvm1 with: c2 => 2 cpu, m1 => 1GB memory and d3 => 3GB disk
                                                             - testvm2 with: c4 => 4 cpu, m2 => 2GB memory
-                                                              (defaults are c2 m1 d3)
+                                                              (defaults are c2 m1 d4)
 
   ./samutev.sh -s 'salt-master1 testvm1 testvm2 testvm3'  launch a saltmaster with multiple new testvms
                                                             - First vm = saltmaster
@@ -118,6 +118,10 @@ In configured `$salt_base` (`samutev.conf`) two directories will be created, if 
 
 Both directories will be available either to the salt master or to masterless minions directly
 
+Before launching vms, samutev checks that `$salt_base/$salt_state_repo` and `$salt_base/$salt_pillar_repo` exist.
+
+The salt master and masterless minions are configured with `state_output: changes_id`, so state runs only print states with changes or errors in full.
+
 ### 1.4.2. vm defaults
 
 ### 1.4.3. multipass
@@ -126,6 +130,8 @@ type | default
 cpu | 2
 memory | 1 (GB)
 disk | 4 (GB)
+
+1 GB memory is tight for a salt master, consider e.g. `-s 'salt-master1:m2 testvm1'`.
 
 ### 1.4.4. gcp
 Type: e2-micro
