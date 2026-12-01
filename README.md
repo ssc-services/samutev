@@ -47,6 +47,14 @@ In `samutev.conf` customize these settings to your need:
 should be the directory of your salt project, where git repos `salt-states` and `salt-pillars` reside
 2. `my_ssh_pub_key=""`   
 used to deploy the ssh-pub-key to each launchend vm to `root` and to the normal user `user`. So you do `ssh root@<vm-ip>` or `ssh user@<vm-ip>`
+3. `salt_version`  
+set a specific salt master/minion version for deployment, which will also be added to apt hold. Defaults to 3006.28
+4. `salt_pillar_repo`  
+set the pillar repo name within $salt_base to mount into the salt-master vm. Defaults to 'salt-pillars'
+5. `salt_state_repo`  
+set the states repo name within $salt_base to mount into the salt-master vm. Defaults to 'salt-states'
+6. `trusted_ca_certs=()`  
+bash array of absolute paths to PEM CA certificate files on your host, which will be added as trusted CAs inside every launched vm, e.g. `trusted_ca_certs=("/usr/local/share/ca-certificates/my-root-ca.crt" "/usr/local/share/ca-certificates/my-sub-ca.crt")`. A file may contain several certificates (bundle). Keep the certificates themselves outside of this git repo; only their paths go into `samutev.conf`. Defaults to an empty list (no additional CAs)
 
 Further, in `samutev.conf` you can customize [cloudinit](https://cloudinit.readthedocs.io/en/latest/) to bootstrap the vms.
 

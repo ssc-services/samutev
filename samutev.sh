@@ -23,12 +23,65 @@ scriptpath=$(readlink -f "${0}")
 # shellcheck source=samutev.conf.template
 source "${scriptpath%.*}".conf
 
+# defaults for settings introduced after a conf file was first created
+: "${salt_version:=3006.28}"
+: "${salt_state_repo:=salt-states}"
+: "${salt_pillar_repo:=salt-pillars}"
+
 if [ ! -d "$salt_base" ]; then
   echo
   echo " configured salt_base=\"$salt_base\" not found!"
   echo " please configure a valid directory"
   echo
   exit 23
+fi
+
+# build the cloudinit ca_certs section from the certificate files configured in trusted_ca_certs
+# only the certificates' paths are configured here, the certificates themselves stay outside of git
+CLOUDINIT_ca_certs=""
+# shellcheck disable=SC2154
+if [ "${#trusted_ca_certs[@]}" -gt 0 ]; then
+  for CA_CERT in "${trusted_ca_certs[@]}"; do
+    if [ ! -e "$CA_CERT" ]; then
+      # an empty array expands to one empty element on bash < 4.4 -> ignore it
+      [ -z "$CA_CERT" ] && continue
+      echo
+      echo " configured trusted_ca_certs entry \"$CA_CERT\" not found!"
+      echo " please configure a readable absolute path to a PEM certificate file"
+      echo
+      exit 24
+    fi
+    case "$CA_CERT" in
+      /*) ;;
+      *)
+        echo
+        echo " configured trusted_ca_certs entry \"$CA_CERT\" is not an absolute path!"
+        echo
+        exit 24
+        ;;
+    esac
+    if [ ! -r "$CA_CERT" ]; then
+      echo
+      echo " configured trusted_ca_certs entry \"$CA_CERT\" is not readable!"
+      echo
+      exit 24
+    fi
+    if ! grep -q -- "-----BEGIN CERTIFICATE-----" "$CA_CERT"; then
+      echo
+      echo " configured trusted_ca_certs entry \"$CA_CERT\" contains no PEM certificate!"
+      echo
+      exit 24
+    fi
+    # a file may hold more than one certificate -> emit one cloudinit entry per certificate,
+    # because update-ca-certificates inside the VM only picks up the first one of a file
+    CLOUDINIT_ca_certs="$CLOUDINIT_ca_certs$(
+      awk '/-----BEGIN CERTIFICATE-----/{print "  - |"; p=1} p{print "    " $0} /-----END CERTIFICATE-----/{p=0}' "$CA_CERT"
+    )"$'\n'
+  done
+  CLOUDINIT_ca_certs="
+ca_certs:
+  trusted:
+$(printf %s "$CLOUDINIT_ca_certs")"
 fi
 
 # MEMORY_GB filter is somehow not working -> resort to grep...
@@ -212,15 +265,15 @@ function create_test_VMs() {
   case $TYPE in
   "masterless")
     # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_2_masterless" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
+    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_masterless" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
     ;;
   "minion")
     # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_2_minion" "$CLOUDINIT_3_user" | sed -e "s/xxxIPxxx/$MASTER_IP/" > tmp_cloudinit.$$
+    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_minion" "$CLOUDINIT_3_user" | sed -e "s/xxxIPxxx/$MASTER_IP/" > tmp_cloudinit.$$
     ;;
   "master")
     # shellcheck disable=SC2154
-    echo "$CLOUDINIT_1_header" "$CLOUDINIT_2_master" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
+    echo "$CLOUDINIT_1_header" "$CLOUDINIT_ca_certs" "$CLOUDINIT_2_master" "$CLOUDINIT_3_user" > tmp_cloudinit.$$
     ;;
   esac
 
@@ -285,14 +338,14 @@ function create_test_VMs() {
           sudo sed -i "/^.*# samutev .* $VM\$/d" /etc/exports
           # add new exports
           {
-            echo "${salt_base}/salt-states  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
-            echo "${salt_base}/salt-pillars localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
+            echo "${salt_base}/${salt_state_repo}  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
+            echo "${salt_base}/${salt_pillar_repo} localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
             echo "${salt_base}/localstore  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
             echo "${salt_base}/salt-dev-pillars  localhost(insecure,rw,sync,no_subtree_check,no_root_squash) # samutev $TYPE $VM"
           } >> /tmp/exports.$$
 
           # In a masterless scenario this is executed multiple times. Adding the same export >1 time makes NFS fail -> do it only once
-          grep -q "${salt_base}/salt-states" /etc/exports || sudo bash -c "cat /tmp/exports.$$ >> /etc/exports"
+          grep -q "${salt_base}/${salt_state_repo}" /etc/exports || sudo bash -c "cat /tmp/exports.$$ >> /etc/exports"
           # set active and remove backup or revert -> TBD terminate (and cleanup?) here when export mgmt fails
           # TBD why does exportfs -a (instead of restart, which would be better) doesn't remove removed exports?
           if sudo systemctl restart nfs-kernel-server; then sudo rm -f /etc/exports.$$; else sudo cp -p /etc/exports.$$ /etc/exports; fi
@@ -304,13 +357,13 @@ function create_test_VMs() {
       "masterless")
         echo "${PROV}" | grep -q '^multipass$' || autossh -M $AUTOSSH_MPORT -f -N -R 2049:localhost:2049 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VMIP}"
         AUTOSSH_MPORT=$((AUTOSSH_MPORT+2))
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-states
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-pillars
+        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_state_repo}"
+        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_pillar_repo}"
 
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-states        "${VM}":/srv/salt/salt-states; else \
-        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-states /srv/salt/salt-states"; fi
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-pillars       "${VM}":/srv/salt/salt-pillars; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-pillars /srv/salt/salt-pillars"; fi
+        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_state_repo}"        "${VM}":/srv/salt/"${salt_state_repo}"; else \
+        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_state_repo}\" /srv/salt/${salt_state_repo}"; fi
+        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_pillar_repo}"      "${VM}":/srv/salt/"${salt_pillar_repo}"; else \
+        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_pillar_repo}\" /srv/salt/${salt_pillar_repo}"; fi
 
         ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/localstore
 
@@ -330,13 +383,13 @@ function create_test_VMs() {
       "master")
         echo "${PROV}" | grep -q '^multipass$' || autossh -M $AUTOSSH_MPORT -f -N -R 2049:localhost:2049 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VMIP}"
 
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-states
-        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/salt-pillars
+        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_state_repo}"
+        ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/"${salt_pillar_repo}"
 
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-states        "${VM}":/srv/salt/salt-states; else \
-        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-states /srv/salt/salt-states"; fi
-        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}"/salt-pillars       "${VM}":/srv/salt/salt-pillars; else \
-        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}\"/salt-pillars /srv/salt/salt-pillars"; fi
+        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_state_repo}"       "${VM}":/srv/salt/"${salt_state_repo}"; else \
+        ${EXEC_CMD_PREFIX} --                         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do echo Waiting for cloud-init to finish... && sleep 5; done && mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_state_repo}\" /srv/salt/${salt_state_repo}"; fi
+        if echo "${PROV}" | grep -q '^multipass$'; then multipass mount "${salt_base}/${salt_pillar_repo}"       "${VM}":/srv/salt/"${salt_pillar_repo}"; else \
+        ${EXEC_CMD_PREFIX} --                         "mount -t nfs -o proto=tcp localhost:\"${salt_base}/${salt_pillar_repo}\" /srv/salt/${salt_pillar_repo}"; fi
 
         ${EXEC_CMD_PREFIX} --                         sudo mkdir -p /srv/salt/localstore
 

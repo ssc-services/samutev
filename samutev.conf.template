@@ -1,5 +1,12 @@
 salt_base=""
+salt_version="3006.28"
+salt_pillar_repo="salt-pillars"
+salt_state_repo="salt-states"
 my_ssh_pub_key=""
+# absolute paths of PEM CA certificate files to be trusted inside the created VMs
+# the certificates themselves must not be committed to a git repo
+# e.g. trusted_ca_certs=("/usr/local/share/ca-certificates/my-root-ca.crt" "/usr/local/share/ca-certificates/my-sub-ca.crt")
+trusted_ca_certs=()
 DEFAULT_GCP_ZONE="europe-west4-a"
 FALLBACK_GCP_MACH_TYPE="e2-micro"
 # --------------------------------------------------
@@ -59,7 +66,7 @@ apt:
         -----END PGP PUBLIC KEY BLOCK-----
     salt.list:
       source: |
-        deb [ arch=amd64 ] https://repo.saltproject.io/salt/py3/ubuntu/VERSION_ID/amd64/latest VERSION_CODENAME main
+        deb [ arch=amd64 ] https://packages.broadcom.com/artifactory/saltproject-deb/ stable main
   geoip: false
 package_update: true
 package_upgrade: false
@@ -68,8 +75,12 @@ package_upgrade: false
 # --------------------------------------------------
 CLOUDINIT_2_master="
 packages:
-  - salt-master
+  - salt-master=$salt_version
+  - salt-common=$salt_version
   - nfs-common
+
+runcmd:
+  - [ apt-mark, hold, salt-master, salt-common ]
 
 write_files:
 - content: |
@@ -77,19 +88,23 @@ write_files:
       - roots
       file_roots:
         base:
-          - /srv/salt/salt-states
+          - /srv/salt/${salt_state_repo}
           - /srv/salt/localstore
       pillar_roots:
         base:
           - /srv/salt/salt-dev-pillars
-          - /srv/salt/salt-pillars
+          - /srv/salt/${salt_pillar_repo}
   path: /etc/salt/master.d/master.conf
 "
 
 CLOUDINIT_2_masterless="
 packages:
-  - salt-minion
+  - salt-minion=$salt_version
+  - salt-common=$salt_version
   - nfs-common
+
+runcmd:
+  - [ apt-mark, hold, salt-minion, salt-common ]
 
 write_files:
 - content: |
@@ -98,19 +113,23 @@ write_files:
       - roots
       file_roots:
         base:
-          - /srv/salt/salt-states
+          - /srv/salt/${salt_state_repo}
           - /srv/salt/localstore
       pillar_roots:
         base:
           - /srv/salt/salt-dev-pillars
-          - /srv/salt/salt-pillars
+          - /srv/salt/${salt_pillar_repo}
   path: /etc/salt/minion.d/masterless_minion.conf
 "
 
 # --------------------------------------------------
 CLOUDINIT_2_minion="
 packages:
-  - salt-minion
+  - salt-minion=$salt_version
+  - salt-common=$salt_version
+
+runcmd:
+  - [ apt-mark, hold, salt-minion, salt-common ]
 
 write_files:
 - content: |
