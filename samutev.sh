@@ -6,6 +6,7 @@
 # 2020-10-21 RO
 # 2020-11-18 TS
 # 2021-02-10 TS added first poc for gcp capability
+# 2026-12-01 RO configurable salt version, state and pillar repo names, trusted ca certs, default gcp zone and fallback machine type
 
 # default provider is multipass
 PROV=${PROVIDER:-multipass}
