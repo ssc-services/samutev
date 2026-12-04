@@ -1,0 +1,96 @@
+# samutev configuration
+#
+# copy to 'samutev.toml' and adjust - samutev looks for it in
+#   1. the path given via --config
+#   2. the current directory
+#   3. ~/.config/samutev/samutev.toml
+#   4. next to the samutev executable
+#
+# all values have defaults, so you usually only need salt_base + my_ssh_pub_key.
+# old samutev.conf files can be converted with: samutev --migrate samutev.conf
+
+[samutev]
+# directory of your salt project, where the git repos below reside
+salt_base = ""
+# multipass | gcp  (can be overridden per run with --provider or $PROVIDER)
+provider = "multipass"
+# salt master/minion version installed via apt (also added to apt-mark hold);
+# set the exact package version of your saltproject repo if needed
+salt_version = "3006.28"
+salt_state_repo = "salt-states"
+salt_pillar_repo = "salt-pillars"
+# public key deployed to root and $username inside every vm - mandatory,
+# samutev reaches every vm via ssh (also mutagen and salt use it)
+my_ssh_pub_key = ""
+# optional private key used to ssh into the vms. If empty, samutev picks the
+# private key whose .pub file matches my_ssh_pub_key. Passphrase-protected
+# keys must be loaded in the ssh-agent (ssh-add), since everything here runs
+# non-interactive (BatchMode)
+ssh_private_key = ""
+# absolute paths of PEM CA certificate files to be trusted inside the vms;
+# the certificates themselves must not be committed to a git repo
+trusted_ca_certs = []
+
+[vm]
+cpu = 2
+memory = 1.0        # GB
+disk_multipass = 4  # GB
+disk_gcp = 10       # GB (gcp minimum)
+locale = "en_US.UTF-8"
+keyboard = "de"
+username = "user"   # normal user with sudo rights inside the vms
+
+[gcp]
+zone = "europe-west4-a"
+# used when cpu/memory cannot be mapped to an e2 custom machine type
+fallback_machine_type = "e2-micro"
+
+# ---------------------------------------------------------------
+# live sync between $salt_base/<dir> and /srv/salt/<dir> inside the
+# vms - done by mutagen, which pushes its agent to the vms over ssh,
+# so the vms never need to download anything
+# ---------------------------------------------------------------
+[sync]
+# one-way-safe | one-way-replica | two-way-safe | two-way-resolved
+# two-way-resolved: changes from both sides are synced, on conflicts the
+# host (your repo) wins
+default_mode = "two-way-resolved"
+ignore = [".git"]
+# per-directory overrides, e.g. to protect a repo from vm-side changes:
+# [sync.modes]
+# salt-states = "one-way-replica"
+
+# ---------------------------------------------------------------
+# per-run timeouts in seconds
+# ---------------------------------------------------------------
+[timeouts]
+ssh = 600         # wait until ssh into a fresh vm works
+cloudinit = 900   # wait until cloud-init has finished
+first_sync = 300  # wait until the first mutagen sync completed
+minions = 600     # wait for minions to answer test.ping
+
+# ---------------------------------------------------------------
+# additional cloud-config, deep-merged into the generated one
+# (your values win) - see https://cloudinit.readthedocs.io/examples.html
+# ---------------------------------------------------------------
+# [cloud_init]
+# package_upgrade = true
+# runcmd = [["echo", "hello"]]
+
+# ---------------------------------------------------------------
+# content of the dev-pillar files created in $salt_base/salt-dev-pillars
+# ---------------------------------------------------------------
+# [devpillars]
+# top = "base:\n  '*':\n    - devpillars\n"
+# content = 'test:\n  pillar:\n    key: "testvalue"\n'
+
+# ---------------------------------------------------------------
+# optional profiles, selected with --profile <name>; keys can be
+# written flat (they override [samutev]) or as sections
+# ([profiles.work.vm], [profiles.work.gcp], ...)
+# ---------------------------------------------------------------
+# [profiles.work]
+# salt_base = "/home/me/work-project/salt"
+# provider = "gcp"
+# [profiles.work.vm]
+# keyboard = "us"

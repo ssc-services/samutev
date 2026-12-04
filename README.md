@@ -1,130 +1,181 @@
 <!-- TOC -->
 
 - [1. samutev: Salt Multipass Test Vm's](#1-samutev-salt-multipass-test-vms)
-    - [1.1. requirements](#11-requirements)
-    - [1.2. configuration](#12-configuration)
-    - [1.3. usage](#13-usage)
-        - [1.3.1. gcp](#131-gcp)
-        - [1.3.2. multipass](#132-multipass)
-    - [1.4. some details](#14-some-details)
-        - [1.4.1. directories](#141-directories)
-        - [1.4.2. vm defaults](#142-vm-defaults)
-        - [1.4.3. multipass](#143-multipass)
-        - [1.4.4. gcp](#144-gcp)
-        - [1.4.5. performance](#145-performance)
+  - [1.1. requirements](#11-requirements)
+  - [1.2. installation](#12-installation)
+  - [1.3. configuration](#13-configuration)
+  - [1.4. usage](#14-usage)
+  - [1.5. how it works](#15-how-it-works)
+    - [1.5.1. launch phases](#151-launch-phases)
+    - [1.5.2. live sync (mutagen)](#152-live-sync-mutagen)
+    - [1.5.3. minion keys](#153-minion-keys)
+    - [1.5.4. directories](#154-directories)
+    - [1.5.5. state / data directory](#155-state--data-directory)
+  - [1.6. vm defaults](#16-vm-defaults)
+  - [1.7. performance](#17-performance)
+  - [1.8. development](#18-development)
+  - [1.9. troubleshooting](#19-troubleshooting)
 
 <!-- /TOC -->
 
 # 1. samutev: Salt Multipass Test Vm's
 
-samutev helps you to deploy [quickly](#145-performance) local test vm's using multipass.
+samutev helps you to deploy local test vm's quickly - either on your machine
+via [multipass](https://multipass.run) or in the cloud via Google Cloud (gcp).
 
-Test-vm's can be deployed either as masterless minion or as a master with minions.  
-The resulting test-vm's are preconfigured with working saltstack.  
-Inside the test-vm's the salt directories are mapped to /srv/salt/*  
+Test-vm's can be deployed either as masterless minion or as a master with
+minions. The resulting test-vm's are preconfigured with working saltstack.
+Inside the test-vm's the salt directories are [live-synced](#152-live-sync-mutagen)
+to /srv/salt/*, so state/pillar edits on the host are immediately testable
+inside the vm's.
+
+Layout: one executable (`samutev`), one library (`samutev_lib.py`) and one
+config file (`samutev.toml`).
 
 ## 1.1. requirements
-- a [salt-repo-base-directory ($salt_base)](#12-configuration) with cloned repos `salt-states` and `salt-pillars` of your project inside
+
+- __python__ 3.11 or newer (on ubuntu 22.04: `apt install python3.11` or newer)
+- a [salt-repo-base-directory ($salt_base)](#13-configuration) with cloned repos `salt-states` and `salt-pillars` of your project inside
 - __ubuntu__ 22.04 or newer as host
 - __multipass__ (`apt install snapd; snap install multipass`)
 - enough __space__ for created vm-disks in `/var`
 - enough __memory__ for created vm's - according to application needs
-- __internet__ connection (for things like package install)  
+- __internet__ connection (for things like package install)
+- __mutagen__ for the [live sync](#152-live-sync-mutagen) - one-time install with `samutev --install-mutagen`
+- a __working ssh key setup__ for `my_ssh_pub_key`: everything samutev does runs non-interactive (ssh BatchMode), so a passphrase-protected private key must be loaded in the ssh-agent (`ssh-add`), or the key file must be passphrase-free / given via `ssh_private_key`
 - In case of a __vmware-vm__ as multipass host, following settings are needed:  
   ![settings vmware-vm](images/vmware_setting.png)
 - In case you want to use __"Google Cloud"__ as a provider backend you need:
   - An account and a project in GCP (with allocated budget)
   - The gcloud cli utility installed (`snap install google-cloud-sdk --classic`)
-  - Some additional dependencies installed (`apt-get install -y nfs-kernel-server portmap autossh`)
   - Gcloud configured to use the correct account/project (core/account property): (`gcloud init`)
 
-## 1.2. configuration
+## 1.2. installation
 
-If you are working first time with samutev, do once `cp samutev.conf.template samutev.conf`
+```bash
+git clone <this repo> && cd samutev
+cp samutev.toml.template samutev.toml      # then edit it, see next section
+./samutev --install-mutagen                # one-time, downloads pinned+checksummed binary
+```
 
-In `samutev.conf` customize these settings to your need:
-1. `salt_base=""`  
-should be the directory of your salt project, where git repos `salt-states` and `salt-pillars` reside
-2. `my_ssh_pub_key=""`   
-used to deploy the ssh-pub-key to each launchend vm to `root` and to the normal user `user`. So you do `ssh root@<vm-ip>` or `ssh user@<vm-ip>`
+Coming from the old bash version? Convert your `samutev.conf`:
+
+```bash
+./samutev --migrate samutev.conf           # writes samutev.toml next to it
+```
+
+(The old CLOUDINIT_* blobs are not migrated - put additional cloud-config
+under `[cloud_init]` instead.)
+
+## 1.3. configuration
+
+samutev searches `samutev.toml` in: `--config <FILE>`, current directory,
+`~/.config/samutev/`, next to the executable. The most important settings:
+
+1. `salt_base`  
+   directory of your salt project, where the git repos `salt-states` and `salt-pillars` reside
+2. `my_ssh_pub_key`  
+   deployed to `root` and to the user `user` in each vm; samutev reaches every vm via ssh, so this is mandatory
 3. `salt_version`  
-set a specific salt master/minion version for deployment, which will also be added to apt hold. Defaults to 3006.28
-4. `salt_pillar_repo`  
-set the pillar repo name within $salt_base to mount into the salt-master vm. Defaults to 'salt-pillars'
-5. `salt_state_repo`  
-set the states repo name within $salt_base to mount into the salt-master vm. Defaults to 'salt-states'
-6. `trusted_ca_certs=()`  
-bash array of absolute paths to PEM CA certificate files on your host, which will be added as trusted CAs inside every launched vm, e.g. `trusted_ca_certs=("/usr/local/share/ca-certificates/my-root-ca.crt" "/usr/local/share/ca-certificates/my-sub-ca.crt")`. A file may contain several certificates (bundle). Keep the certificates themselves outside of this git repo; only their paths go into `samutev.conf`. Defaults to an empty list (no additional CAs)
+   salt master/minion version installed via apt (also added to `apt-mark hold`). Defaults to 3006.28
+4. `salt_state_repo` / `salt_pillar_repo`  
+   repo directory names inside `$salt_base`. Defaults to `salt-states` / `salt-pillars`
+5. `trusted_ca_certs`  
+   absolute paths of PEM CA files that become trusted CAs inside every vm; only the paths go into the config, the certificates themselves stay outside of git
+6. `[sync]`  
+   [live sync](#152-live-sync-mutagen) mode per directory, defaults to `two-way-resolved`
+7. `[vm]`, `[gcp]`, `[timeouts]`  
+   resource defaults, gcp zone etc. - see comments in the template
+8. `[profiles.<name>]`  
+   optional project profiles, selected with `--profile <name>`
 
-Further, in `samutev.conf` you can customize [cloudinit](https://cloudinit.readthedocs.io/en/latest/) to bootstrap the vms.
+Provider selection: `provider` in the config, overridden by `--provider` or `$PROVIDER`.
 
-If you intend to use the GCP provider backend you also need to customize 
-1. `my_ssh_pub_key=""`  
-should be the public SSH key you want to use to connect to the instances
-2. `DEFAULT_GCP_ZONE` and `FALLBACK_GCP_MACH_TYPE`   
-should not be modified unless you know what/why you are doing 
-
-## 1.3. usage
-
-### 1.3.1. gcp
-See section `multipass` - only the default values displayed differ a little.
-To use provider `gcp` instead of the default (`multipass`) just prefix the script with `PROVIDER=gcp`:
-```
-PROVIDER=gcp ./samutev.sh -h 
-```
-
-### 1.3.2. multipass
-```
-Usage:
-  ./samutev.sh -h                        display this help message
-  ./samutev.sh [-r <release>] -n <VM>    new    <VM> with masterless minion
-  ./samutev.sh [-r <release>] -s <VM>    new    <VM> with minion and salt master, first vm => saltmaster, minimum of 2 vms
-  ./samutev.sh -d <VM>                   delete <VM>
-  ./samutev.sh -l                        list vms
-
-                                         <release>: default is 'lts' aliased to 'resolute'
-                                         Other available options are:
-                                           - 22.04 (or jammy)
-                                           - 24.04 (or noble)
-                                           - 26.04 (or resolute or lts)
-
-Examples:
-  ./samutev.sh -n  testvm                                 launch new testvm            as masterless minion
-  ./samutev.sh -n 'testvm1 testvm2 testvm3'               launch multiple new testvms  as masterless minions
-  ./samutev.sh -n 'testvm1:c2:m1:d3 testvm2:c4:m2'        launch multiple new testvms  as masterless minions
-                                                          with special settings for cpu, memory and disk:
-                                                            - testvm1 with: c2 => 2 cpu, m1 => 1GB memory and d3 => 3GB disk
-                                                            - testvm2 with: c4 => 4 cpu, m2 => 2GB memory
-                                                              (defaults are c2 m1 d4)
-
-  ./samutev.sh -s 'salt-master1 testvm1 testvm2 testvm3'  launch a saltmaster with multiple new testvms
-                                                            - First vm = saltmaster
-                                                            - Minimum = 2 vms
-  ./samutev.sh -s 'salt-master1:c2:m2:d6 testvm1'         same as above but with custom resource settings
-
-  ./samutev.sh -d  testvm                                 delaunch/delete testvm
-  ./samutev.sh -d 'testvm1 testvm2 testvm3'               delaunch/delete multiple testvms
+## 1.4. usage
 
 ```
+samutev -h                                     show help with all options
 
-## 1.4. some details
+samutev -n  testvm                             launch new testvm            as masterless minion
+samutev -n 'testvm1 testvm2 testvm3'           launch multiple new testvms  as masterless minions
+samutev -n 'testvm1:c2:m1:d3 testvm2:c4:m2'    ... with special settings for cpu, memory and disk:
+                                                 - testvm1 with: c2 => 2 cpu, m1 => 1GB memory and d3 => 3GB disk
+                                                 - testvm2 with: c4 => 4 cpu, m2 => 2GB memory
+                                               (defaults from [vm], shown by -h)
+samutev -n  newvm --master salt-master1        launch newvm as minion of the existing salt-master1
+samutev -s 'salt-master1 testvm1 testvm2'      launch a saltmaster with new testvms (first vm = saltmaster, min. 2 vms)
+samutev -d  testvm                             delaunch/delete testvm
+samutev -d 'testvm1 testvm2 testvm3'           delaunch/delete multiple testvms
+samutev -l                                     list vms
+samutev --releases                             list available ubuntu lts releases
 
-### 1.4.1. directories
-In configured `$salt_base` (`samutev.conf`) two directories will be created, if not already there:
-- `localstore/`  -   configured as `file_roots`  
+samutev -r 24.04 -n testvm                     launch based on a specific release (version, codename or 'lts' = default)
+```
+
+Further options: `--provider multipass|gcp`, `--config`, `--profile`,
+`--releases` (available ubuntu lts releases),
+`--dry-run` (show the provider/mutagen/ssh commands instead of running them).
+
+GCP works exactly like multipass, just prefix with `--provider gcp` (or set it
+in the config).
+
+## 1.5. how it works
+
+### 1.5.1. launch phases
+
+1. __preflight:__ config/dependency/name-collision checks, image resolution,
+   reserved static internal IPs (gcp)
+2. __phase 1 (parallel):__ all vms launch simultaneously; cloud-init only
+   bootstraps user/ssh-keys/CA-certs and installs the salt packages
+3. __phase 2 (ordered):__ wait for cloud-init, [start live sync](#152-live-sync-mutagen),
+   configure + start the master, [pre-seed minion keys](#153-minion-keys),
+   configure + start the minions, verify with `salt '*' test.ping`
+
+### 1.5.2. live sync (mutagen)
+
+The directories `salt-states`, `salt-pillars`, `salt-dev-pillars` and
+`localstore` are synced between host and the master/masterless vms with
+[mutagen](https://mutagen.io). The mutagen binary and its agent payload live
+on the __host__, the agent is pushed to the vms over ssh - the vms never
+download anything. Sessions survive vm reboots and are cleaned up on `-d`.
+
+Default mode is `two-way-resolved`: changes on both sides are synced, but on
+conflicts the __host (your repo) wins__. Note that this also means deleting
+files inside the vm propagates to the host. Per-directory overrides (e.g.
+`one-way-replica` to make a repo read-only in the vm) go into `[sync.modes]`.
+`.git` is ignored by default.
+
+Useful commands: `mutagen sync list` (status), `mutagen daemon stop` (pause).
+
+### 1.5.3. minion keys
+No polling and no blanket key acceptance: samutev generates the key pair of
+each minion __on the master__ (`salt-key --gen-keys`), installs the public key
+directly into `/etc/salt/pki/master/minions/<id>` (pre-accepted) and pushes the
+private key plus the master's public key to the minion over ssh. Adding a
+minion to an already running master later works via `-n newvm --master <name>`;
+if pre-seeding is not possible samutev falls back to targeted `salt-key -a`.
+
+### 1.5.4. directories
+
+In configured `$salt_base` two directories will be created, if not already there:
+- `localstore/` - configured as `file_roots`  
    place to put states or binaries - outside of git repos
-- `salt-dev-pillars/devpillars.sls`  -    configured as `pillar_roots`  
-   place to put you dev-pillars - outside of git repos
+- `salt-dev-pillars/devpillars.sls` - configured as `pillar_roots`  
+   place to put your dev-pillars - outside of git repos
 
-Both directories will be available either to the salt master or to masterless minions directly
+The salt master and masterless minions are configured with `state_output: changes_id`,
+so state runs only print states with changes or errors in full.
 
-Before launching vms, samutev checks that `$salt_base/$salt_state_repo` and `$salt_base/$salt_pillar_repo` exist.
+### 1.5.5. state / data directory
 
-The salt master and masterless minions are configured with `state_output: changes_id`, so state runs only print states with changes or errors in full.
+`~/.samutev/` (override with `$SAMUTEV_HOME`) holds the state of launched vms
+(`state.json`), the samutev-owned ssh config/known_hosts (host keys are
+recorded with `accept-new`), the mutagen binary and its session data.
 
-### 1.4.2. vm defaults
+## 1.6. vm defaults
 
-### 1.4.3. multipass
+__multipass__
+
 type | default
 -----|--------
 cpu | 2
@@ -133,29 +184,57 @@ disk | 4 (GB)
 
 1 GB memory is tight for a salt master, consider e.g. `-s 'salt-master1:m2 testvm1'`.
 
-### 1.4.4. gcp
-Type: e2-micro
+__gcp__
+
+machine types are derived from cpu/memory as e2 custom types (falling back to
+`FALLBACK_GCP_MACH_TYPE` if not mappable), each vm gets a reserved static
+internal IP and keeps its external IP.
 
 type | default
 -----|--------
 cpu | 2
 memory | 1 (GB)
-disk | 10 (GB)
+disk | 10 (GB, gcp minimum)
 
+## 1.7. performance
 
-### 1.4.5. performance
-some meassured times, create 4 vm's, 1 salt-master and 3 minions:  
-`samutev.sh -s "project-master project-app project-db project-web"`  
+measured times for creating 4 vms, 1 salt-master and 3 minions:  
+`samutev -s "project-master project-app project-db project-web"`  
+(these numbers are from the old sequential bash version - expect them to drop
+now that the vms launch in parallel and no NFS tunneling is needed):
 
 __multipass__
-environment | time
-------------|------
-vm Testcluster (4GB RAM)| 10:49 min
-Lenovo x390 (16GB RAM)| 04:27 min
-Lenovo T14 AMD (32GB RAM)| 03:45 min
-Lenoveo P53 (32GB RAM)| 03:31 min
+
+environment                 | time      | samutev style
+----------------------------|-----------|--------------
+vm Testcluster (4GB RAM)    | 10:49 min | old
+Lenovo x390 (16GB RAM)      | 04:27 min | old
+Lenovo T14 G1 AMD (32GB RAM)| 03:45 min | old
+Lenovo P53 (32GB RAM)       | 03:31 min | old
+Lenovo T14 G5 AMD (32GB RAM)| 03:01 min | new
+
+old = bash, sequential  
+new = python, parallelized
 
 __gcp__
 environment | time
 ------------|------
 google cloud| 05:38
+
+## 1.8. development
+
+    pytest tests/ -q                                   # unit tests
+    ruff check samutev samutev_lib.py tests/           # linting
+    mypy --ignore-missing-imports samutev samutev_lib.py
+
+CI runs all three on every push/PR.
+
+## 1.9. troubleshooting
+
+| symptom | fix |
+|---|---|
+| `ssh ... Permission denied (publickey)` | your private key is passphrase-protected and not in the ssh-agent (samutev runs ssh in BatchMode): `ssh-add`, or set `ssh_private_key` in the config |
+| mutagen sessions stuck `Disconnected` after a samutev/machine restart | `mutagen daemon stop` and rerun the last samutev command (the daemon then starts with a fresh environment) |
+| mutagen uses wrong ssh key | samutev points mutagen at its own ssh wrapper/config (`~/.samutev/ssh/ssh`, `~/.samutev/ssh.config`) - check `mutagen daemon stop` if an old daemon keeps running with stale env |
+| a vm from an aborted run blocks the name | `./samutev -d <name>` (or `multipass delete --purge` / `gcloud ... delete` directly) |
+| salt can't read files under /srv/salt (PermissionError) or states/pillars are empty | the mutagen session was created by an old samutev version with wrong permission handling - delete the vm(s) and launch again (or terminate the sessions and wipe /srv/salt/* in the vm so the sync re-creates everything) |

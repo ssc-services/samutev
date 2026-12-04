@@ -1,2 +1,6 @@
 samutev.conf
+samutev.toml
 .idea
+__pycache__/
+.mypy_cache/
+.ruff_cache/

@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+#
+# samutev - launch/delaunch multipass (or gcp) vms with masterless minion(s)
+# or a salt master with minions for easy testing of salt states
+#
+# 2020-10-21 RO
+# 2020-11-18 TS
+# 2021-02-10 TS added first poc for gcp capability
+# 2026-12-04 RO python rewrite: toml config, mutagen live sync, parallel
+#                launch, pre-seeded minion keys
+#
+# requires: python >= 3.11, samutev_lib.py next to this file, samutev.toml
+# see README.md for details
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import samutev_lib as sl
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="samutev",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="launch/delaunch test vms with masterless minions or a salt master with minions",
+        epilog="""\
+examples:
+  samutev -n  testvm                                 launch new testvm            as masterless minion
+  samutev -n 'testvm1 testvm2 testvm3'               launch multiple new testvms  as masterless minions
+  samutev -n 'testvm1:c2:m1:d3 testvm2:c4:m2'        same but with custom cpu/memory/disk settings
+  samutev -n  newvm --master salt-master1            launch newvm as minion of the existing salt-master1
+  samutev -s 'salt-master1 testvm1 testvm2'          launch a saltmaster with 2 new testvms (first vm = saltmaster)
+  samutev -s 'salt-master1:c2:m2:d6 testvm1'         same as above but with custom resource settings
+  samutev -d  testvm                                 delaunch/delete testvm
+  samutev -d 'testvm1 testvm2 testvm3'               delaunch/delete multiple testvms
+  samutev -l                                         list vms
+  samutev -r 24.04 -n testvm                         launch testvm based on a specific ubuntu lts release
+
+resource settings (:cN cpu, :mN memory in GB, :dN disk in GB) override the
+defaults from samutev.toml ([vm] section).
+
+live sync between $salt_base/<repo> and /srv/salt/<repo> inside the vms is
+done with mutagen - see 'samutev --install-mutagen' and the [sync] section.
+""",
+    )
+    action = parser.add_argument_group("actions (choose exactly one)")
+    action.add_argument(
+        "-n", "--new", metavar="VM",
+        help="new vm(s) as masterless minion(s), or as minion(s) of an existing "
+             "master with --master - multiple vms as one quoted string",
+    )
+    action.add_argument(
+        "-s", "--new-with-saltmaster", metavar="VM",
+        help="new vm(s) with salt master and minion(s), first vm = saltmaster, minimum of 2 vms",
+    )
+    action.add_argument("-d", "--delete", metavar="VM", help="delete vm(s)")
+    action.add_argument("-l", "--list", action="store_true", help="list vms")
+    action.add_argument(
+        "--install-mutagen", action="store_true",
+        help="download and install the pinned mutagen binary (host-side, one-time)",
+    )
+    action.add_argument(
+        "--migrate", metavar="CONF",
+        help="convert an old bash samutev.conf to samutev.toml and exit",
+    )
+    action.add_argument(
+        "--releases", action="store_true", help="list available ubuntu releases and exit"
+    )
+    misc = parser.add_argument_group("options")
+    misc.add_argument("-r", "--release", metavar="RELEASE", help="ubuntu lts release: version, codename or 'lts' (default)")
+    misc.add_argument("--master", metavar="NAME", help="with -n: attach the new vm(s) as minion(s) to this existing master vm")
+    misc.add_argument("--provider", choices=sorted(sl.PROVIDERS), help="override the provider from the config")
+    misc.add_argument("--config", metavar="FILE", help="path to samutev.toml")
+    misc.add_argument("--profile", metavar="NAME", help="use a [profiles.NAME] section of the config")
+    misc.add_argument("--force", action="store_true", help="with --install-mutagen: reinstall even if already installed")
+    misc.add_argument("--dry-run", action="store_true", help="show the provider commands instead of executing them")
+    return parser
+
+
+def run_parallel(tasks: list) -> list[Exception | None]:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(tasks)))) as pool:
+        futures = [pool.submit(t[0], *t[1:]) for t in tasks]
+        results: list[Exception | None] = []
+        for future in futures:
+            try:
+                future.result()
+                results.append(None)
+            except sl.AppError as exc:
+                results.append(exc)
+    return results
+
+
+class Context:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.home = Path(os.environ.get("SAMUTEV_HOME", "~/.samutev")).expanduser()
+        self.home.mkdir(parents=True, exist_ok=True)
+        cfg_path = sl.find_config_file(args.config, SCRIPT_DIR)
+        self.cfg = sl.load_config(cfg_path, args.profile)
+        if args.provider:
+            self.cfg.provider = args.provider
+        elif os.environ.get("PROVIDER"):
+            self.cfg.provider = os.environ["PROVIDER"].lower()
+            if self.cfg.provider not in sl.PROVIDERS:
+                sl.fail(f" unsupported PROVIDER=\"{os.environ['PROVIDER']}\" - valid values are: multipass, gcp", sl.EXIT_CONFIG)
+        self.provider = sl.make_provider(self.cfg)
+        self.ssh = sl.Ssh(self.home, self.cfg)
+        self.mutagen = sl.Mutagen(self.home)
+        self.state = sl.State(self.home)
+
+    # -- shared building blocks ---------------------------------------------
+    def check_names_free(self, specs: list[sl.VmSpec]) -> None:
+        if sl.DRY_RUN:
+            return
+        for spec in specs:
+            if self.provider.exists(spec.name):
+                sl.fail(f"vm '{spec.name}' already exists - delete it first or choose another name", sl.EXIT_USAGE)
+
+    def launch_and_wait(
+        self,
+        specs: list[sl.VmSpec],
+        role: str,
+        release: str | None,
+        master: str | None = None,
+    ) -> dict[str, str]:
+        """Launch vms (cloud-init: users/keys/salt packages only) and wait for
+        cloud-init to finish; returns {vm_name: ip} of the successfully
+        launched vms."""
+        ca_certs = sl.validate_ca_certs(self.cfg)
+        if not self.cfg.my_ssh_pub_key:
+            sl.fail("my_ssh_pub_key is not configured - ssh into the vms (and therefore samutev) will not work", sl.EXIT_CONFIG)
+        image = self.provider.resolve_image(release)
+        cloudinit = sl.write_cloudinit_file(sl.build_cloudinit(self.cfg, role, ca_certs))
+        try:
+            launched = sl.launch_vms(self.provider, specs, image, cloudinit, self.state, role, master)
+        finally:
+            os.unlink(cloudinit)
+        if not launched:
+            return {}
+        ips: dict[str, str] = {}
+        results = run_parallel([(self.wait_one, name) for name in launched])
+        for name, err in zip(launched, results):
+            if err is None:
+                ips[name] = self.state.get(name)["ip"]  # type: ignore[index]
+            else:
+                sl.warn(f"setup of vm '{name}' failed: {err}")
+        return ips
+
+    def wait_one(self, name: str) -> None:
+        ip = self.provider.ip(name)
+        sl.wait_cloudinit(self.ssh, self.cfg, name, ip)
+        self.state.put(name, ip=ip)
+
+    def provision_masterless(self, ips: dict[str, str]) -> bool:
+        ok = True
+        results = run_parallel([(self.sync_one, name, ip) for name, ip in ips.items()])
+        for (name, _), err in zip(ips.items(), results):
+            if err:
+                ok = False
+                sl.warn(f"sync setup for vm '{name}' failed: {err}")
+        return ok
+
+    def sync_one(self, name: str, ip: str) -> None:
+        info = self.state.get(name) or {}
+        if not info.get("sessions"):
+            sl.start_sync(self.ssh, self.cfg, self.mutagen, self.state, name, ip)
+
+    def provision_master(self, name: str, ip: str) -> None:
+        self.sync_one(name, ip)
+        sl.start_master(self.ssh, ip)
+
+    def attach_minions(
+        self, master_name: str, master_ip: str, minion_ips: dict[str, str]
+    ) -> bool:
+        ids = list(minion_ips)
+        keys: dict[str, tuple[str, str]] = {}
+        master_pub = ""
+        try:
+            keys, master_pub = sl.preseed_minion_keys(self.ssh, master_ip, ids)
+        except sl.AppError as exc:
+            sl.warn(f"pre-seeding minion keys failed ({exc}) - falling back to salt-key acceptance")
+        tasks: list[tuple] = []
+        for name, ip in minion_ips.items():
+            if name in keys:
+                tasks.append((sl.setup_minion, self.ssh, name, ip, master_ip, keys[name], master_pub))
+            else:
+                tasks.append((fallback_minion, self.ssh, name, ip, master_ip))
+        results = run_parallel(tasks)
+        ok = all(err is None for err in results)
+        for (name, _), err in zip(minion_ips.items(), results):
+            if err:
+                ok = False
+                sl.warn(f"minion setup of vm '{name}' failed: {err}")
+        if not all(n in keys for n in ids):
+            sl.accept_keys_fallback(self.ssh, master_ip, [n for n in ids if n not in keys])
+        print()
+        if not sl.verify_ping(self.ssh, self.cfg, master_ip, ids):
+            sl.warn("not all minions answered test.ping in time")
+            ok = False
+        return ok
+
+
+def fallback_minion(ssh: sl.Ssh, name: str, ip: str, master_ip: str) -> None:
+    """Without pre-seeded keys the minion generates its own key pair."""
+    conf = (
+        f"master: {master_ip}\n"
+        f"id: {name}\n"
+        "master_tries: -1\n"
+        "state_output: changes_id\n"
+    )
+    ssh.put(ip, "/etc/salt/minion.d/samutev.conf", conf, 0o644)
+    ssh.exec(ip, "systemctl enable --now salt-minion && systemctl restart salt-minion")
+
+
+def print_total(start: float) -> None:
+    duration = int(time.time() - start)
+    print(f"alltogether: {duration // 60:02d}:{duration % 60:02d} min.")
+
+
+def action_delete(ctx: Context) -> int:
+    specs = sl.parse_vm_list(ctx.args.delete, *ctx.cfg.vm_defaults())
+    start = time.time()
+    rc = 0
+    for spec in specs:
+        print(f"delaunching {spec.name}")
+        t0 = time.time()
+        entry = ctx.state.get(spec.name)
+        if entry and entry.get("sessions"):
+            ctx.mutagen.terminate(entry["sessions"], quiet=True)
+        try:
+            ctx.provider.delete(spec.name)
+        except sl.AppError as exc:
+            sl.warn(str(exc))
+            rc = 4
+        ctx.state.remove(spec.name)
+        leftovers = [n for n, e in ctx.state.vms().items() if e.get("master") == spec.name]
+        if leftovers:
+            sl.warn(
+                f"'{spec.name}' was the salt master of {', '.join(leftovers)} - "
+                "those minions can't reach it anymore"
+            )
+        print(f"delaunched  {spec.name} in {int(time.time() - t0):02d} seconds.")
+        print()
+    print_total(start)
+    print()
+    ctx.provider.list_vms()
+    print()
+    return rc
+
+
+def action_new(ctx: Context) -> int:
+    specs = sl.parse_vm_list(ctx.args.new, *ctx.cfg.vm_defaults())
+    sl.prepare_salt_base(ctx.cfg)
+    if ctx.args.master:
+        if not ctx.provider.exists(ctx.args.master):
+            sl.fail(f"master vm '{ctx.args.master}' does not exist", sl.EXIT_USAGE)
+        master_ip = ctx.provider.ip(ctx.args.master)
+        ctx.check_names_free(specs)
+        minion_ips = ctx.launch_and_wait(specs, "minion", ctx.args.release, master=ctx.args.master)
+        if not minion_ips:
+            return 4
+        ok = ctx.attach_minions(ctx.args.master, master_ip, minion_ips)
+        print()
+        print("READY to go:")
+        print(f"    ssh root@{master_ip}")
+        print("    salt '*' test.ping")
+        return 0 if ok else 4
+    ctx.check_names_free(specs)
+    ips = ctx.launch_and_wait(specs, "masterless", ctx.args.release)
+    if not ips:
+        return 4
+    ok = ctx.provision_masterless(ips)
+    print()
+    for name, ip in ips.items():
+        print(f"masterless minion ready: {name}")
+        print(f"    ssh root@{ip}   (salt-call state.apply ... , files below /srv/salt are live-synced)")
+    return 0 if ok else 4
+
+
+def action_with_saltmaster(ctx: Context) -> int:
+    specs = sl.parse_vm_list(ctx.args.new_with_saltmaster, *ctx.cfg.vm_defaults())
+    if len(specs) < 2:
+        sl.fail("need minimum 2 vms - 1 saltmaster-vm and 1 minion-vm", sl.EXIT_USAGE)
+    sl.prepare_salt_base(ctx.cfg)
+    master_spec, minion_specs = specs[0], specs[1:]
+    ctx.check_names_free(specs)
+
+    ca_certs = sl.validate_ca_certs(ctx.cfg)
+    image = ctx.provider.resolve_image(ctx.args.release)
+    start = time.time()
+
+    # phase 1: launch master and minions in parallel, each with its own
+    # cloud-init (which only bootstraps users/keys/salt packages)
+    ci_master = sl.write_cloudinit_file(sl.build_cloudinit(ctx.cfg, "master", ca_certs))
+    ci_minion = sl.write_cloudinit_file(sl.build_cloudinit(ctx.cfg, "minion", ca_certs))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_master = pool.submit(
+                sl.launch_vms, ctx.provider, [master_spec], image, ci_master, ctx.state, "master"
+            )
+            f_minion = pool.submit(
+                sl.launch_vms, ctx.provider, minion_specs, image, ci_minion, ctx.state, "minion", master_spec.name
+            )
+            launched_master = f_master.result()
+            launched_minions = f_minion.result()
+    finally:
+        os.unlink(ci_master)
+        os.unlink(ci_minion)
+
+    if not launched_master:
+        sl.fail(f"salt master {master_spec.name} could not be set up - not setting up the minions", 4)
+    ctx.wait_one(master_spec.name)
+    master_ip = ctx.state.get(master_spec.name)["ip"]  # type: ignore[index]
+    ctx.provision_master(master_spec.name, master_ip)
+
+    minion_ips: dict[str, str] = {}
+    results = run_parallel([(ctx.wait_one, name) for name in launched_minions])
+    for name, err in zip(launched_minions, results):
+        if err:
+            sl.warn(f"setup of vm '{name}' failed: {err}")
+        else:
+            minion_ips[name] = ctx.state.get(name)["ip"]  # type: ignore[index]
+    if not minion_ips:
+        sl.fail("none of the minions could be set up", 4)
+
+    ok = ctx.attach_minions(master_spec.name, master_ip, minion_ips)
+
+    print()
+    print_total(start)
+    print()
+    print("READY to go:")
+    print(f"    ssh root@{master_ip}")
+    if ctx.cfg.provider == "multipass":
+        print(f"    (or: multipass shell {master_spec.name})")
+    print("    salt '*' test.ping")
+    print()
+    return 0 if ok else 4
+
+
+def action_releases(ctx: Context) -> int:
+    images = ctx.provider.images()
+    for img in images:
+        extra = f" (or {img.codename})" if img.codename else ""
+        print(f"  {img.code}{extra}  [{img.launch}]")
+    return 0
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    sl.set_dry_run(args.dry_run)
+
+    try:
+        return dispatch(args)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    except sl.AppError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.code
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    if args.migrate:
+        conf = Path(args.migrate).expanduser()
+        if not conf.is_file():
+            sl.fail(f"file '{conf}' not found", sl.EXIT_CONFIG)
+        target = conf.parent / "samutev.toml"
+        if target.exists():
+            sl.fail(f"refusing to overwrite existing '{target}'", sl.EXIT_CONFIG)
+        target.write_text(sl.migrate_conf(conf.read_text()))
+        print(f"wrote {target} - please review it, old CLOUDINIT_* blobs are not migrated")
+        return 0
+
+    if args.install_mutagen:
+        sl.Mutagen(Path(os.environ.get("SAMUTEV_HOME", "~/.samutev")).expanduser()).install(force=args.force)
+        return 0
+
+    actions = [args.new, args.new_with_saltmaster, args.delete, args.list, args.releases]
+    if sum(bool(a) for a in actions) != 1:
+        sl.fail("choose exactly one action: -n, -s, -d, -l, --releases (see -h)", sl.EXIT_USAGE)
+
+    ctx = Context(args)
+    if args.list:
+        ctx.provider.list_vms()
+        return 0
+    if args.releases:
+        return action_releases(ctx)
+    if args.delete:
+        return action_delete(ctx)
+    if args.new:
+        if args.master and ":" in args.master:
+            sl.fail("--master expects a plain vm name (no resource settings)", sl.EXIT_USAGE)
+        start = time.time()
+        rc = action_new(ctx)
+        print()
+        print_total(start)
+        return rc
+    return action_with_saltmaster(ctx)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

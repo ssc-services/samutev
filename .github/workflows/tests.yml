@@ -1,0 +1,25 @@
+---
+name: tests
+
+"on": [push, pull_request]
+
+jobs:
+  lint-and-test:
+    name: ruff / mypy / pytest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code from repository
+        uses: actions/checkout@v7.0.1
+      - name: Set up python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install tools
+        run: pip install ruff mypy pytest
+      - name: Ruff
+        run: ruff check samutev samutev_lib.py tests/
+      - name: Mypy
+        run: mypy --ignore-missing-imports samutev samutev_lib.py
+      - name: Pytest
+        run: pytest tests/ -q
