@@ -24,7 +24,6 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
@@ -51,6 +50,10 @@ DEFAULT_TIMEOUTS = {
 }
 
 GCP_MINIMUM_DISK = 10
+
+# bootstrap as many vms at once as the bottleneck allows: multipass vms run
+# on this host and saturate its cpu/disk during cloud-init, gcp vms don't
+DEFAULT_MAX_PARALLEL = {"multipass": 2, "gcp": 8}
 
 VM_NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -271,6 +274,7 @@ class Config:
     memory: float = 1.0
     disk_multipass: int = 4
     disk_gcp: int = GCP_MINIMUM_DISK
+    max_parallel: int | None = None  # None -> DEFAULT_MAX_PARALLEL[provider]
     locale: str = "en_US.UTF-8"
     keyboard: str = "de"
     username: str = "user"
@@ -308,6 +312,15 @@ class Config:
     def vm_defaults(self) -> tuple[int, float, int]:
         disk = self.disk_gcp if self.provider == "gcp" else self.disk_multipass
         return (self.cpu, self.memory, disk)
+
+    def parallel_limit(self) -> int:
+        """How many vms may be bootstrapped (launch+cloud-init+sync) at the
+        same time. Locally running vms (multipass) compete with the host for
+        cpu/disk, so the default is small; gcp vms run elsewhere, so full
+        parallelism is free there."""
+        if self.max_parallel:
+            return self.max_parallel
+        return DEFAULT_MAX_PARALLEL.get(self.provider, 8)
 
 
 def find_config_file(explicit: str | None, script_dir: Path) -> Path:
@@ -349,6 +362,7 @@ def _extract(cfg: dict[str, Any]) -> dict[str, Any]:
         ("memory", "vm", "memory"),
         ("disk_multipass", "vm", "disk_multipass"),
         ("disk_gcp", "vm", "disk_gcp"),
+        ("max_parallel", "vm", "max_parallel"),
         ("locale", "vm", "locale"),
         ("keyboard", "vm", "keyboard"),
         ("username", "vm", "username"),
@@ -392,6 +406,10 @@ def load_config(path: Path, profile: str | None = None) -> Config:
         fail(f"invalid option in {path}: {exc}", EXIT_CONFIG)
     if cfg.provider not in ("multipass", "gcp"):
         fail(f"invalid provider '{cfg.provider}' (valid: multipass, gcp)", EXIT_CONFIG)
+    if cfg.max_parallel is not None and (
+        not isinstance(cfg.max_parallel, int) or isinstance(cfg.max_parallel, bool) or cfg.max_parallel < 1
+    ):
+        fail(f"invalid max_parallel '{cfg.max_parallel}' (integer >= 1)", EXIT_CONFIG)
     for mode in [cfg.sync_default_mode, *cfg.sync_modes.values()]:
         if mode not in SYNC_MODES:
             fail(f"invalid sync mode '{mode}' (valid: {', '.join(SYNC_MODES)})", EXIT_CONFIG)
@@ -940,6 +958,13 @@ class Ssh:
     def _run(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return run(cmd, **kwargs)
 
+    def purge_host_key(self, ip: str) -> None:
+        """Drop stored entries for an ip - samutev owns this known_hosts file
+        and a freshly launched vm may reuse the ip (multipass reuses the
+        leases of deleted ones); a stale key makes 'accept-new' reject the
+        connection as changed and locks samutev out of its own vm."""
+        run(["ssh-keygen", "-f", str(self.known_hosts), "-R", ip], check=False)
+
     def wait_ready(self, ip: str, timeout: int) -> None:
         start = time.monotonic()
         last = ""
@@ -953,6 +978,12 @@ class Ssh:
             if self.is_auth_error(last):
                 fail(
                     f"ssh into {ip} was rejected: {last.strip()}\n{self.AUTH_HINT}",
+                    EXIT_RUNTIME,
+                )
+            if "REMOTE HOST IDENTIFICATION HAS CHANGED" in last:
+                fail(
+                    f"ssh to {ip} was refused: host key changed since samutev last saw this ip "
+                    f"- fix with: ssh-keygen -f {self.known_hosts} -R {ip}",
                     EXIT_RUNTIME,
                 )
             info(f"Waiting for ssh on {ip}...")
@@ -1234,40 +1265,29 @@ def write_cloudinit_file(content: str) -> str:
     return path
 
 
-def launch_vms(
+def launch_vm(
     provider: Provider,
-    specs: list[VmSpec],
+    vm: VmSpec,
     image: Image,
     cloudinit_path: str,
     state: State,
     role: str,
     master: str | None = None,
-) -> dict[str, str | None]:
-    """Launch all vms in parallel; return {vm_name: prepared-or-None} for the
-    launched ones and record them in the state file."""
-
-    def one(vm: VmSpec) -> tuple[str, str | None]:
-        info(f"launching {vm.name} ({role} with cpu={vm.cpu} mem={vm.memory:g}G disk={provider.disk_size(vm)}G image='{image.launch}')")
-        prepared = provider.prepare(vm)
-        provider.launch(vm, image, cloudinit_path, prepared=prepared)
-        return (vm.name, prepared)
-
-    results: dict[str, str | None] = {}
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(specs)))) as pool:
-        futures = [pool.submit(one, vm) for vm in specs]
-        for future in futures:
-            try:
-                name, prepared = future.result()
-                results[name] = prepared
-                state.put(name, provider=provider.name, role=role, master=master)
-            except AppError as exc:
-                warn(f"launching failed: {exc}")
-    return results
+) -> None:
+    """Launch a single vm and record it in the state file; raises AppError on
+    failure. Concurrency is the caller's job (see 'samutev': one queue for
+    launch+cloud-init+sync so the host/gcp is never saturated)."""
+    info(f"launching {vm.name} ({role} with cpu={vm.cpu} mem={vm.memory:g}G disk={provider.disk_size(vm)}G image='{image.launch}')")
+    prepared = provider.prepare(vm)
+    provider.launch(vm, image, cloudinit_path, prepared=prepared)
+    state.put(vm.name, provider=provider.name, role=role, master=master)
 
 
 def wait_cloudinit(ssh: Ssh, cfg: Config, name: str, ip: str) -> None:
     ssh.wait_ready(ip, cfg.timeout("ssh"))
     info(f"waiting for cloud-init on {name}...")
+    if DRY_RUN:
+        return
     try:
         proc = ssh.exec(
             ip, "cloud-init status --wait",

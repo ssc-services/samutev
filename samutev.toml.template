@@ -36,6 +36,11 @@ cpu = 2
 memory = 1.0        # GB
 disk_multipass = 4  # GB
 disk_gcp = 10       # GB (gcp minimum)
+# how many vms are bootstrapped (launch + cloud-init + first sync) at the
+# same time. multipass vms run on this host and compete with it for cpu/disk
+# during cloud-init, so the default there is small (2); gcp vms run elsewhere
+# and are booted fully in parallel (8). Override per run with --parallel N
+# max_parallel = 2
 locale = "en_US.UTF-8"
 keyboard = "de"
 username = "user"   # normal user with sudo rights inside the vms

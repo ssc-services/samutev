@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Unit tests for samutev_lib (no providers / no network needed)."""
 
+import importlib.machinery
+import importlib.util
 import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -193,6 +197,17 @@ def test_session_names():
     assert sl.Mutagen.session_name("Test_VM", "a.b") == "samutev-test-vm-a-b"
 
 
+def test_purge_host_key(tmp_path, monkeypatch):
+    """multipass reuses the ips of deleted vms - stale known_hosts entries
+    must be dropped before bootstrapping into such an ip, since ssh.config
+    uses accept-new, which *rejects* changed keys"""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sl, "run", lambda cmd, **kw: calls.append(cmd))
+    ssh = sl.Ssh(tmp_path, sl.Config(my_ssh_pub_key="ssh-ed25519 AAAA test"))
+    ssh.purge_host_key("10.1.2.3")
+    assert calls == [["ssh-keygen", "-f", str(ssh.known_hosts), "-R", "10.1.2.3"]]
+
+
 def test_multipass_info_json_both_schemas(monkeypatch):
     """multipass < 1.16 uses 'instance_info', >= 1.16 uses 'info'."""
     payload = {"errors": [], "info": {"m": {"state": "Running", "ipv4": ["10.0.0.9"]}}}
@@ -276,3 +291,86 @@ def test_migrate_conf():
     assert data["samutev"]["salt_pillar_repo"] == "ssc-pillars"
     assert data["samutev"]["trusted_ca_certs"] == ["/a.crt", "/b.crt"]
     assert data["gcp"]["zone"] == "us-east1-b"
+
+
+# ---------------------------------------------------------------------------
+# max_parallel (concurrency limit)
+
+
+def test_max_parallel_defaults_and_override(tmp_path):
+    default = sl.load_config(write_config(tmp_path))
+    assert default.provider == "multipass"
+    assert default.parallel_limit() == 2  # multipass default
+    default.provider = "gcp"
+    assert default.parallel_limit() == 8  # gcp default
+    path = tmp_path / "explicit.toml"
+    path.write_text('[samutev]\nsalt_base = "/tmp"\nprovider = "gcp"\n[vm]\nmax_parallel = 5\n')
+    cfg = sl.load_config(path)
+    assert cfg.parallel_limit() == 5  # explicit value wins over the provider default
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true"])
+def test_max_parallel_rejects_invalid(tmp_path, value):
+    path = tmp_path / "bad.toml"
+    path.write_text(f'[samutev]\nsalt_base = "/tmp"\n[vm]\nmax_parallel = {value}\n')
+    with pytest.raises(sl.AppError):
+        sl.load_config(path)
+
+
+# ---------------------------------------------------------------------------
+# orchestration (loads the 'samutev' executable as a module)
+
+
+def _load_executable():
+    path = Path(__file__).resolve().parent.parent / "samutev"
+    loader = importlib.machinery.SourceFileLoader("samutev_cli", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("samutev_cli", loader))
+    loader.exec_module(module)
+    return module
+
+
+cli = _load_executable()
+
+
+def test_cli_parser_parallel():
+    assert cli.build_parser().parse_args(["-n", "vm1"]).parallel is None
+    assert cli.build_parser().parse_args(["--parallel", "3", "-n", "vm1"]).parallel == 3
+
+
+def test_timings_record_and_report(capsys):
+    t = cli.Timings()
+    t.record("m1", "launch", 1.2)
+    t.record("m1", "launch", 0.8)  # accumulates
+    t.record("m1", "master", 3)
+    t.record("v1", "launch", 2)
+    t.report()
+    lines = [line.strip().split() for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert lines[0] == ["timings", "per", "vm", "(seconds):"]
+    assert lines[1] == ["vm", "launch", "master", "total"]
+    assert lines[2] == ["m1", "2", "3", "5"]
+    assert lines[3] == ["v1", "2", "-", "2"]
+    cli.Timings().report()  # empty -> prints nothing
+    assert capsys.readouterr().out == ""
+
+
+def test_run_parallel_limits_concurrency_and_rolls():
+    """The pool behind the bootstrap queue: never more than 'limit' tasks at
+    once - but rolling, the third task starts when the *fast* second one
+    frees its slot, not when the slow first one ends (no batch barrier)."""
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    events: list[tuple[str, str]] = []
+
+    def task(name: str, dur: float) -> None:
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            events.append(("start", name))
+        time.sleep(dur)
+        with lock:
+            state["active"] -= 1
+            events.append(("end", name))
+
+    cli.run_parallel([(task, "a", 0.30), (task, "b", 0.02), (task, "c", 0.02)], limit=2)
+    assert state["peak"] == 2
+    assert events.index(("start", "c")) < events.index(("end", "a"))

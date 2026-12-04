@@ -71,15 +71,36 @@ runtime dependencies beyond python>=3.11 stdlib + mutagen (host-side, via
 10. **ssh into VMs is BatchMode**: passphrase keys must be in the ssh-agent;
     the identity is auto-detected by matching `my_ssh_pub_key` against
     `~/.ssh/*.pub`.
+11. **`--dry-run` flows end-to-end**: `run()` fakes an empty rc=0 result, so
+    anything that parses command output (`wait_cloudinit` looking for
+    `status: done`) needs an explicit `if DRY_RUN: return` - otherwise the
+    preview dies midway.
+12. **multipass reuses the IPs of deleted VMs**: `~/.samutev/known_hosts`
+    then holds an old host key for a new VM's IP and `accept-new` *rejects*
+    it ("REMOTE HOST IDENTIFICATION HAS CHANGED" - looks like a hang in
+    "Waiting for ssh"). `Ssh.purge_host_key` is called when bootstrapping a
+    launched VM and on `-d`; samutev fully owns that known_hosts file, so
+    purging is safe.
 
 ## Orchestration invariants
 
-- Phase 1: *all* VMs launch in parallel; cloud-init only bootstraps
-  (users/ssh keys/CA certs/salt packages). Nothing master-related may move
-  into phase 1.
-- Phase 2 order: cloud-init wait -> `/srv/salt` + sync sessions + first sync
-  -> master up -> pre-seed keys -> minion config/keys/start (parallel) ->
+- Bootstrap is a *rolling queue* (ThreadPoolExecutor, FIFO): at most
+  `max_parallel` VMs (default 2 multipass / 8 gcp, `[vm] max_parallel`,
+  `--parallel N`) run their **heavy** work per VM - `launch -> cloud-init
+  wait -> /srv/salt + sync sessions + first sync` - one slot spans all of
+  it, that is what keeps the host from saturating. With `-s` the master is
+  enqueued first. No batch barriers, no uncapped parallel launch.
+- cloud-init only bootstraps (users/ssh keys/CA certs/salt packages);
+  nothing master-related may move into it.
+- Cheap work is uncapped and event-gated: master phase = start salt-master
+  + pre-seed keys (does NOT wait for minions); minion setup = waits on a
+  `threading.Event` for the master phase, then config/keys/start; finally
   `salt -L ... test.ping`.
+- Minions get their mutagen sessions in their own bootstrap phase - all VM
+  roles (master/minion/masterless) sync; do not move sync back to a
+  master-only or end-of-run step.
+- `Timings` records per-VM stage seconds from every phase and prints the
+  table at the end of `-s`/`-n` - keep new stages wired into it.
 - Pre-seeding must stay idempotent: existing accepted keys for an id are
   deleted (`salt-key -d`) and regenerated, so re-adding an id works.
 - Everything recorded in `~/.samutev/state.json` (ips, roles, mutagen

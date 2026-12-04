@@ -17,9 +17,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import samutev_lib as sl
 
@@ -43,6 +47,7 @@ examples:
   samutev -d 'testvm1 testvm2 testvm3'               delaunch/delete multiple testvms
   samutev -l                                         list vms
   samutev -r 24.04 -n testvm                         launch testvm based on a specific ubuntu lts release
+  samutev --parallel 1 -s 'salt-master1 testvm1'     bootstrap the vms one after another (gentlest to the host)
 
 resource settings (:cN cpu, :mN memory in GB, :dN disk in GB) override the
 defaults from samutev.toml ([vm] section).
@@ -78,6 +83,11 @@ done with mutagen - see 'samutev --install-mutagen' and the [sync] section.
     misc.add_argument("-r", "--release", metavar="RELEASE", help="ubuntu lts release: version, codename or 'lts' (default)")
     misc.add_argument("--master", metavar="NAME", help="with -n: attach the new vm(s) as minion(s) to this existing master vm")
     misc.add_argument("--provider", choices=sorted(sl.PROVIDERS), help="override the provider from the config")
+    misc.add_argument(
+        "--parallel", type=int, metavar="N",
+        help="max vms bootstrapped at the same time (default: 2 for multipass, "
+             "8 for gcp; 1 = one after another - see [vm] max_parallel)",
+    )
     misc.add_argument("--config", metavar="FILE", help="path to samutev.toml")
     misc.add_argument("--profile", metavar="NAME", help="use a [profiles.NAME] section of the config")
     misc.add_argument("--force", action="store_true", help="with --install-mutagen: reinstall even if already installed")
@@ -85,8 +95,8 @@ done with mutagen - see 'samutev --install-mutagen' and the [sync] section.
     return parser
 
 
-def run_parallel(tasks: list) -> list[Exception | None]:
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(tasks)))) as pool:
+def run_parallel(tasks: list, limit: int = 8) -> list[Exception | None]:
+    with ThreadPoolExecutor(max_workers=min(limit, max(1, len(tasks)))) as pool:
         futures = [pool.submit(t[0], *t[1:]) for t in tasks]
         results: list[Exception | None] = []
         for future in futures:
@@ -96,6 +106,46 @@ def run_parallel(tasks: list) -> list[Exception | None]:
             except sl.AppError as exc:
                 results.append(exc)
     return results
+
+
+class Timings:
+    """Wall-clock seconds per vm and stage (for the summary table at the end)
+    - shows where a run really spends its time."""
+
+    STAGES = ("launch", "cloud-init", "sync", "master", "keys", "minion")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._durations: dict[str, dict[str, float]] = {}
+
+    def record(self, vm: str, stage: str, seconds: float) -> None:
+        with self._lock:
+            stages = self._durations.setdefault(vm, {})
+            stages[stage] = stages.get(stage, 0.0) + seconds
+
+    @contextmanager
+    def stage(self, vm: str, name: str) -> Iterator[None]:
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.record(vm, name, time.monotonic() - start)
+
+    def report(self) -> None:
+        if not self._durations:
+            return
+        stages = [s for s in self.STAGES if any(s in d for d in self._durations.values())]
+        table = [["vm", *stages, "total"]]
+        for vm, done in self._durations.items():
+            row = [vm]
+            row += [f"{done[s]:.0f}" if s in done else "-" for s in stages]
+            row.append(f"{sum(done.values()):.0f}")
+            table.append(row)
+        widths = [max(len(r[i]) for r in table) for i in range(len(table[0]))]
+        print()
+        print("timings per vm (seconds):")
+        for row in table:
+            print("  " + "  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
 
 
 class Context:
@@ -115,6 +165,10 @@ class Context:
         self.ssh = sl.Ssh(self.home, self.cfg)
         self.mutagen = sl.Mutagen(self.home)
         self.state = sl.State(self.home)
+        if args.parallel is not None and args.parallel < 1:
+            sl.fail("--parallel needs a number >= 1", sl.EXIT_USAGE)
+        self.limit = args.parallel if args.parallel is not None else self.cfg.parallel_limit()
+        self.timings = Timings()
 
     # -- shared building blocks ---------------------------------------------
     def check_names_free(self, specs: list[sl.VmSpec]) -> None:
@@ -124,6 +178,10 @@ class Context:
             if self.provider.exists(spec.name):
                 sl.fail(f"vm '{spec.name}' already exists - delete it first or choose another name", sl.EXIT_USAGE)
 
+    def check_ssh_configured(self) -> None:
+        if not self.cfg.my_ssh_pub_key:
+            sl.fail("my_ssh_pub_key is not configured - ssh into the vms (and therefore samutev) will not work", sl.EXIT_CONFIG)
+
     def launch_and_wait(
         self,
         specs: list[sl.VmSpec],
@@ -131,81 +189,113 @@ class Context:
         release: str | None,
         master: str | None = None,
     ) -> dict[str, str]:
-        """Launch vms (cloud-init: users/keys/salt packages only) and wait for
-        cloud-init to finish; returns {vm_name: ip} of the successfully
-        launched vms."""
+        """Rolling bootstrap of the vms: at most self.limit of them run their
+        heavy work (launch -> cloud-init -> first sync) at the same time, the
+        next one starts as soon as any slot frees up (vms keep the given
+        order). Returns {vm_name: ip} of the successful ones."""
         ca_certs = sl.validate_ca_certs(self.cfg)
-        if not self.cfg.my_ssh_pub_key:
-            sl.fail("my_ssh_pub_key is not configured - ssh into the vms (and therefore samutev) will not work", sl.EXIT_CONFIG)
+        self.check_ssh_configured()
         image = self.provider.resolve_image(release)
         cloudinit = sl.write_cloudinit_file(sl.build_cloudinit(self.cfg, role, ca_certs))
         try:
-            launched = sl.launch_vms(self.provider, specs, image, cloudinit, self.state, role, master)
+            with ThreadPoolExecutor(max_workers=self.limit) as pool:
+                futures = {
+                    spec.name: pool.submit(
+                        self.bootstrap_one, spec, role, image, cloudinit, master
+                    )
+                    for spec in specs
+                }
+                ips: dict[str, str] = {}
+                for name, future in futures.items():
+                    try:
+                        ips[name] = future.result()
+                    except sl.AppError as exc:
+                        sl.warn(f"setup of vm '{name}' failed: {exc}")
+            return ips
         finally:
             os.unlink(cloudinit)
-        if not launched:
-            return {}
-        ips: dict[str, str] = {}
-        results = run_parallel([(self.wait_one, name) for name in launched])
-        for name, err in zip(launched, results):
-            if err is None:
-                ips[name] = self.state.get(name)["ip"]  # type: ignore[index]
-            else:
-                sl.warn(f"setup of vm '{name}' failed: {err}")
-        return ips
 
-    def wait_one(self, name: str) -> None:
-        ip = self.provider.ip(name)
-        sl.wait_cloudinit(self.ssh, self.cfg, name, ip)
-        self.state.put(name, ip=ip)
-
-    def provision_masterless(self, ips: dict[str, str]) -> bool:
-        ok = True
-        results = run_parallel([(self.sync_one, name, ip) for name, ip in ips.items()])
-        for (name, _), err in zip(ips.items(), results):
-            if err:
-                ok = False
-                sl.warn(f"sync setup for vm '{name}' failed: {err}")
-        return ok
+    def bootstrap_one(
+        self,
+        spec: sl.VmSpec,
+        role: str,
+        image: sl.Image,
+        cloudinit: str,
+        master: str | None = None,
+    ) -> str:
+        """The heavy per-vm work (one slot in the queue covers all of it -
+        that is what limits the load on the host): launch, wait for
+        cloud-init, set up the sync dirs and run the first sync."""
+        with self.timings.stage(spec.name, "launch"):
+            sl.launch_vm(self.provider, spec, image, cloudinit, self.state, role, master)
+        ip = self.provider.ip(spec.name)
+        self.ssh.purge_host_key(ip)  # the ip may belong to a vm deleted earlier
+        with self.timings.stage(spec.name, "cloud-init"):
+            sl.wait_cloudinit(self.ssh, self.cfg, spec.name, ip)
+        self.state.put(spec.name, ip=ip)
+        with self.timings.stage(spec.name, "sync"):
+            self.sync_one(spec.name, ip)
+        return ip
 
     def sync_one(self, name: str, ip: str) -> None:
         info = self.state.get(name) or {}
         if not info.get("sessions"):
             sl.start_sync(self.ssh, self.cfg, self.mutagen, self.state, name, ip)
 
-    def provision_master(self, name: str, ip: str) -> None:
-        self.sync_one(name, ip)
-        sl.start_master(self.ssh, ip)
+    def preseed_keys(
+        self, master_name: str, master_ip: str, ids: list[str]
+    ) -> tuple[dict[str, tuple[str, str]], str]:
+        """Pre-seed a key pair per minion on the master; on failure return no
+        keys and let the callers fall back to salt-key acceptance."""
+        with self.timings.stage(master_name, "keys"):
+            try:
+                return sl.preseed_minion_keys(self.ssh, master_ip, ids)
+            except sl.AppError as exc:
+                sl.warn(f"pre-seeding minion keys failed ({exc}) - falling back to salt-key acceptance")
+        return {}, ""
 
-    def attach_minions(
-        self, master_name: str, master_ip: str, minion_ips: dict[str, str]
-    ) -> bool:
-        ids = list(minion_ips)
-        keys: dict[str, tuple[str, str]] = {}
-        master_pub = ""
-        try:
-            keys, master_pub = sl.preseed_minion_keys(self.ssh, master_ip, ids)
-        except sl.AppError as exc:
-            sl.warn(f"pre-seeding minion keys failed ({exc}) - falling back to salt-key acceptance")
-        tasks: list[tuple] = []
-        for name, ip in minion_ips.items():
-            if name in keys:
-                tasks.append((sl.setup_minion, self.ssh, name, ip, master_ip, keys[name], master_pub))
+    def setup_minion_one(
+        self,
+        name: str,
+        ip: str,
+        master_ip: str,
+        key: tuple[str, str] | None,
+        master_pub: str,
+    ) -> None:
+        with self.timings.stage(name, "minion"):
+            if key is not None:
+                sl.setup_minion(self.ssh, name, ip, master_ip, key, master_pub)
             else:
-                tasks.append((fallback_minion, self.ssh, name, ip, master_ip))
+                fallback_minion(self.ssh, name, ip, master_ip)
+
+    def setup_minions(
+        self, master_ip: str, minion_ips: dict[str, str], keys: dict[str, tuple[str, str]], master_pub: str
+    ) -> list[str]:
+        """Configure the minions (cheap - ssh puts and a service start) in
+        parallel; returns the names that came up."""
+        tasks = [
+            (self.setup_minion_one, name, ip, master_ip, keys.get(name), master_pub)
+            for name, ip in minion_ips.items()
+        ]
         results = run_parallel(tasks)
-        ok = all(err is None for err in results)
+        done = []
         for (name, _), err in zip(minion_ips.items(), results):
-            if err:
-                ok = False
+            if err is None:
+                done.append(name)
+            else:
                 sl.warn(f"minion setup of vm '{name}' failed: {err}")
-        if not all(n in keys for n in ids):
-            sl.accept_keys_fallback(self.ssh, master_ip, [n for n in ids if n not in keys])
+        if not all(n in keys for n in minion_ips):
+            sl.accept_keys_fallback(self.ssh, master_ip, [n for n in minion_ips if n not in keys])
+        return done
+
+    def attach_minions(self, master_name: str, master_ip: str, minion_ips: dict[str, str]) -> bool:
+        keys, master_pub = self.preseed_keys(master_name, master_ip, list(minion_ips))
+        done = self.setup_minions(master_ip, minion_ips, keys, master_pub)
         print()
-        if not sl.verify_ping(self.ssh, self.cfg, master_ip, ids):
-            sl.warn("not all minions answered test.ping in time")
-            ok = False
-        return ok
+        if not done:
+            sl.warn("none of the minions could be set up")
+            return False
+        return sl.verify_ping(self.ssh, self.cfg, master_ip, done)
 
 
 def fallback_minion(ssh: sl.Ssh, name: str, ip: str, master_ip: str) -> None:
@@ -240,6 +330,8 @@ def action_delete(ctx: Context) -> int:
         except sl.AppError as exc:
             sl.warn(str(exc))
             rc = 4
+        if entry and entry.get("ip"):
+            ctx.ssh.purge_host_key(entry["ip"])  # the ip will be reused at some point
         ctx.state.remove(spec.name)
         leftovers = [n for n, e in ctx.state.vms().items() if e.get("master") == spec.name]
         if leftovers:
@@ -277,12 +369,11 @@ def action_new(ctx: Context) -> int:
     ips = ctx.launch_and_wait(specs, "masterless", ctx.args.release)
     if not ips:
         return 4
-    ok = ctx.provision_masterless(ips)
     print()
     for name, ip in ips.items():
         print(f"masterless minion ready: {name}")
         print(f"    ssh root@{ip}   (salt-call state.apply ... , files below /srv/salt are live-synced)")
-    return 0 if ok else 4
+    return 0 if len(ips) == len(specs) else 4
 
 
 def action_with_saltmaster(ctx: Context) -> int:
@@ -294,54 +385,122 @@ def action_with_saltmaster(ctx: Context) -> int:
     ctx.check_names_free(specs)
 
     ca_certs = sl.validate_ca_certs(ctx.cfg)
+    ctx.check_ssh_configured()
     image = ctx.provider.resolve_image(ctx.args.release)
     start = time.time()
 
-    # phase 1: launch master and minions in parallel, each with its own
-    # cloud-init (which only bootstraps users/keys/salt packages)
+    # each role gets its own cloud-init (which only bootstraps
+    # users/keys/salt packages - nothing master-related)
     ci_master = sl.write_cloudinit_file(sl.build_cloudinit(ctx.cfg, "master", ca_certs))
     ci_minion = sl.write_cloudinit_file(sl.build_cloudinit(ctx.cfg, "minion", ca_certs))
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_master = pool.submit(
-                sl.launch_vms, ctx.provider, [master_spec], image, ci_master, ctx.state, "master"
-            )
-            f_minion = pool.submit(
-                sl.launch_vms, ctx.provider, minion_specs, image, ci_minion, ctx.state, "minion", master_spec.name
-            )
-            launched_master = f_master.result()
-            launched_minions = f_minion.result()
+        rc = bootstrap_with_saltmaster(ctx, master_spec, minion_specs, image, ci_master, ci_minion)
     finally:
         os.unlink(ci_master)
         os.unlink(ci_minion)
-
-    if not launched_master:
-        sl.fail(f"salt master {master_spec.name} could not be set up - not setting up the minions", 4)
-    ctx.wait_one(master_spec.name)
-    master_ip = ctx.state.get(master_spec.name)["ip"]  # type: ignore[index]
-    ctx.provision_master(master_spec.name, master_ip)
-
-    minion_ips: dict[str, str] = {}
-    results = run_parallel([(ctx.wait_one, name) for name in launched_minions])
-    for name, err in zip(launched_minions, results):
-        if err:
-            sl.warn(f"setup of vm '{name}' failed: {err}")
-        else:
-            minion_ips[name] = ctx.state.get(name)["ip"]  # type: ignore[index]
-    if not minion_ips:
-        sl.fail("none of the minions could be set up", 4)
-
-    ok = ctx.attach_minions(master_spec.name, master_ip, minion_ips)
-
     print()
     print_total(start)
+    ctx.timings.report()
     print()
-    print("READY to go:")
-    print(f"    ssh root@{master_ip}")
-    if ctx.cfg.provider == "multipass":
-        print(f"    (or: multipass shell {master_spec.name})")
-    print("    salt '*' test.ping")
-    print()
+    return rc
+
+
+def bootstrap_with_saltmaster(
+    ctx: Context,
+    master_spec: sl.VmSpec,
+    minion_specs: list[sl.VmSpec],
+    image: sl.Image,
+    ci_master: str,
+    ci_minion: str,
+) -> int:
+    """Rolling queue: at most ctx.limit vms bootstrap at the same time (the
+    master is queued first); a new vm starts as soon as any slot frees up,
+    there is no waiting for whole batches. The cheap part of each vm runs as
+    soon as it is bootstrapped - the master starts salt-master and pre-seeds
+    the minion keys without waiting for the minions, a minion gets its
+    config/keys/start as soon as it and the master are both ready."""
+    minion_names = [s.name for s in minion_specs]
+    master_done: dict[str, Any] = {}
+    master_up = threading.Event()
+
+    boot_pool = ThreadPoolExecutor(max_workers=ctx.limit)
+    cheap_pool = ThreadPoolExecutor(max_workers=len(minion_specs) + 1)
+    try:
+        f_master = boot_pool.submit(ctx.bootstrap_one, master_spec, "master", image, ci_master)
+        f_boot = {
+            s.name: boot_pool.submit(
+                ctx.bootstrap_one, s, "minion", image, ci_minion, master_spec.name
+            )
+            for s in minion_specs
+        }
+
+        def master_phase() -> None:
+            try:
+                ip = f_master.result()
+                with ctx.timings.stage(master_spec.name, "master"):
+                    sl.start_master(ctx.ssh, ip)
+                keys, master_pub = ctx.preseed_keys(master_spec.name, ip, minion_names)
+                master_done.update(ip=ip, keys=keys, master_pub=master_pub)
+            except Exception as exc:  # noqa: BLE001 - worker boundary, minions report it below
+                master_done["error"] = exc
+            finally:
+                master_up.set()
+
+        def minion_phase(name: str, boot: Future[str]) -> str:
+            ip = boot.result()
+            master_up.wait()
+            if "ip" not in master_done:
+                err = master_done.get("error")
+                raise sl.AppError(
+                    f"salt master '{master_spec.name}' could not be set up"
+                    + (f" ({err})" if err else ""),
+                    4,
+                )
+            ctx.setup_minion_one(
+                name, ip, master_done["ip"],
+                master_done["keys"].get(name), master_done["master_pub"],
+            )
+            return ip
+
+        cheap_pool.submit(master_phase)
+        f_setup = {n: cheap_pool.submit(minion_phase, n, f) for n, f in f_boot.items()}
+        minion_ok: dict[str, str] = {}
+        for name, future in f_setup.items():
+            try:
+                minion_ok[name] = future.result()
+            except Exception as exc:  # noqa: BLE001 - worker boundary, one vm must not kill the others
+                sl.warn(f"setup of vm '{name}' failed: {exc}")
+    finally:
+        boot_pool.shutdown()
+        cheap_pool.shutdown()
+
+    if "ip" not in master_done:
+        err = master_done.get("error")
+        print(
+            f"salt master {master_spec.name} could not be set up"
+            + (f": {err}" if err else "")
+            + " - the minions were launched but not configured",
+            file=sys.stderr,
+        )
+        return 4
+    master_ip = master_done["ip"]
+    keys = master_done["keys"]
+    ok = bool(minion_ok)
+    if not ok:
+        sl.warn("none of the minions could be set up")
+    if not all(n in keys for n in minion_ok):
+        sl.accept_keys_fallback(ctx.ssh, master_ip, [n for n in minion_ok if n not in keys])
+    if ok:
+        print()
+        if not sl.verify_ping(ctx.ssh, ctx.cfg, master_ip, list(minion_ok)):
+            sl.warn("not all minions answered test.ping in time")
+            ok = False
+        print()
+        print("READY to go:")
+        print(f"    ssh root@{master_ip}")
+        if ctx.cfg.provider == "multipass":
+            print(f"    (or: multipass shell {master_spec.name})")
+        print("    salt '*' test.ping")
     return 0 if ok else 4
 
 
@@ -402,6 +561,7 @@ def dispatch(args: argparse.Namespace) -> int:
         rc = action_new(ctx)
         print()
         print_total(start)
+        ctx.timings.report()
         return rc
     return action_with_saltmaster(ctx)
 
