@@ -234,7 +234,7 @@ vm Testcluster (4GB RAM)    | 10:49 min | old
 Lenovo x390 (16GB RAM)      | 04:27 min | old
 Lenovo T14 G1 AMD (32GB RAM)| 03:45 min | old
 Lenovo P53 (32GB RAM)       | 03:31 min | old
-Lenovo T14 G5 AMD (32GB RAM)| 03:01 min | new
+Lenovo T14 G5 AMD (32GB RAM)| 02:09 min | new
 
 old = bash, sequential  
 new = python with all 4 vms bootstrapped at once - fastest wall time on that
@@ -271,11 +271,11 @@ CI runs all three on every push/PR.
 
 ## 1.9. troubleshooting
 
-| symptom | fix |
-|---|---|
-| `ssh ... Permission denied (publickey)` | your private key is passphrase-protected and not in the ssh-agent (samutev runs ssh in BatchMode): `ssh-add`, or set `ssh_private_key` in the config |
-| mutagen sessions stuck `Disconnected` after a samutev/machine restart | `mutagen daemon stop` and rerun the last samutev command (the daemon then starts with a fresh environment) |
-| mutagen uses wrong ssh key | samutev points mutagen at its own ssh wrapper/config (`~/.samutev/ssh/ssh`, `~/.samutev/ssh.config`) - check `mutagen daemon stop` if an old daemon keeps running with stale env |
-| a vm from an aborted run blocks the name | `./samutev -d <name>` (or `multipass delete --purge` / `gcloud ... delete` directly) |
-| salt can't read files under /srv/salt (PermissionError) or states/pillars are empty | the mutagen session was created by an old samutev version with wrong permission handling - delete the vm(s) and launch again (or terminate the sessions and wipe /srv/salt/* in the vm so the sync re-creates everything) |
-| `Waiting for ssh on <ip>...` never ends / ssh complains `REMOTE HOST IDENTIFICATION HAS CHANGED` | multipass reused the ip of a deleted vm and an old key is stored in `~/.samutev/known_hosts` - samutev purges that on launch and delete, to repair by hand: `ssh-keygen -f ~/.samutev/known_hosts -R <ip>` |
+| symptom                                                                                          | fix                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh ... Permission denied (publickey)`                                                          | your private key is passphrase-protected and not in the ssh-agent (samutev runs ssh in BatchMode): `ssh-add`, or set `ssh_private_key` in the config                                                                      |
+| mutagen sessions stuck `Disconnected` after a samutev/machine restart                            | `mutagen daemon stop` and rerun the last samutev command (the daemon then starts with a fresh environment)                                                                                                                |
+| mutagen uses wrong ssh key                                                                       | samutev points mutagen at its own ssh wrapper/config (`~/.samutev/ssh/ssh`, `~/.samutev/ssh.config`) - check `mutagen daemon stop` if an old daemon keeps running with stale env                                          |
+| a vm from an aborted run blocks the name                                                         | `./samutev -d <name>` (or `multipass delete --purge` / `gcloud ... delete` directly)                                                                                                                                      |
+| salt can't read files under /srv/salt (PermissionError) or states/pillars are empty              | the mutagen session was created by an old samutev version with wrong permission handling - delete the vm(s) and launch again (or terminate the sessions and wipe /srv/salt/* in the vm so the sync re-creates everything) |
+| `Waiting for ssh on <ip>...` never ends / ssh complains `REMOTE HOST IDENTIFICATION HAS CHANGED` | multipass reused the ip of a deleted vm and an old key is stored in `~/.samutev/known_hosts` - samutev purges that on launch and delete, to repair by hand: `ssh-keygen -f ~/.samutev/known_hosts -R <ip>`                |
