@@ -119,6 +119,9 @@ runtime dependencies beyond python>=3.11 stdlib + mutagen (host-side, via
     ruff check samutev samutev_lib.py tests/
     mypy --ignore-missing-imports samutev samutev_lib.py
     ./samutev --config <toml> --dry-run -s 'm1 v1'    # preview without touching VMs
+    ./samutev --config <toml> --print-config [--profile NAME] [--provider X]
+        # print the final merged config as TOML (base + profile + overrides,
+        # via samutev_lib.dump_config) - the output is itself a valid samutev.toml
 
 CI (`.github/workflows/tests.yml`) runs the three checks above on 3.12.
 
