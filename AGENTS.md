@@ -99,6 +99,11 @@ runtime dependencies beyond python>=3.11 stdlib + mutagen (host-side, via
 - Minions get their mutagen sessions in their own bootstrap phase - all VM
   roles (master/minion/masterless) sync; do not move sync back to a
   master-only or end-of-run step.
+- `salt_state_repos`/`salt_pillar_repos` are lists: each repo = one mutagen
+  session (`/srv/salt/<name>`) + one `file_roots`/`pillar_roots` entry.
+  Precedence: `localstore` (states) / `salt-dev-pillars` (pillars) first,
+  then the repos in config order. The old singular keys must keep failing
+  with a clear error in `_extract()` - do not silently accept them.
 - `Timings` records per-VM stage seconds from every phase and prints the
   table at the end of `-s`/`-n` - keep new stages wired into it.
 - Pre-seeding must stay idempotent: existing accepted keys for an id are
