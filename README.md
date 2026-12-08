@@ -85,8 +85,8 @@ samutev searches `samutev.toml` in: `--config <FILE>`, current directory,
    deployed to `root` and to the user `user` in each vm; samutev reaches every vm via ssh, so this is mandatory
 3. `salt_version`  
    salt master/minion version installed via apt (also added to `apt-mark hold`). Defaults to 3006.28
-4. `salt_state_repo` / `salt_pillar_repo`  
-   repo directory names inside `$salt_base`. Defaults to `salt-states` / `salt-pillars`
+4. `salt_state_repos` / `salt_pillar_repos`  
+   lists of repo directory names inside `$salt_base`. Defaults to `["salt-states"]` / `["salt-pillars"]`; every repo is live-synced to `/srv/salt/<name>` and served by the master - earlier entries win for same-named states/pillars, `localstore` and `salt-dev-pillars` override all repos
 5. `trusted_ca_certs`  
    absolute paths of PEM CA files that become trusted CAs inside every vm; only the paths go into the config, the certificates themselves stay outside of git
 6. `[sync]`  
@@ -153,9 +153,10 @@ in the config).
 
 ### 1.5.2. live sync (mutagen)
 
-The directories `salt-states`, `salt-pillars`, `salt-dev-pillars` and
-`localstore` are synced between host and every vm (master, minions and
-masterless ones) with [mutagen](https://mutagen.io). The mutagen binary and
+Every configured repo from `salt_state_repos` / `salt_pillar_repos`, plus
+`salt-dev-pillars` and `localstore`, are synced between host and every vm
+(master, minions and masterless ones) with [mutagen](https://mutagen.io).
+The mutagen binary and
 its agent payload live
 on the __host__, the agent is pushed to the vms over ssh - the vms never
 download anything. Sessions survive vm reboots and are cleaned up on `-d`.

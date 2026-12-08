@@ -59,7 +59,7 @@ BASE_TOML = """\
 [samutev]
 salt_base = "{base}"
 my_ssh_pub_key = "ssh-ed25519 AAAA test"
-salt_pillar_repo = "ssc-pillars"
+salt_pillar_repos = ["ssc-pillars"]
 
 [vm]
 cpu = 3
@@ -82,7 +82,8 @@ def write_config(tmp_path: Path, name: str = "samutev.toml") -> Path:
 
 def test_load_config(tmp_path):
     cfg = sl.load_config(write_config(tmp_path))
-    assert cfg.salt_pillar_repo == "ssc-pillars"
+    assert cfg.salt_pillar_repos == ["ssc-pillars"]
+    assert cfg.salt_state_repos == ["salt-states"]  # default
     assert cfg.cpu == 3
     assert cfg.sync_default_mode == "one-way-replica"
     assert cfg.provider == "multipass"  # default
@@ -115,6 +116,53 @@ def test_sync_dirs_and_modes(tmp_path):
     srcs = {d[0]: d[1] for d in cfg.sync_dirs()}
     assert srcs["salt-states"] == "/base/salt-states"
     assert cfg.sync_modes.get("salt-states", cfg.sync_default_mode) == "one-way-replica"
+
+
+def test_sync_dirs_multiple_repos(tmp_path):
+    path = tmp_path / "multi.toml"
+    path.write_text(
+        f'[samutev]\nsalt_base = "{tmp_path}"\n'
+        'salt_state_repos = ["states-a", "states-b"]\n'
+        'salt_pillar_repos = ["pillars-a"]\n'
+    )
+    cfg = sl.load_config(path)
+    dirs = cfg.sync_dirs()
+    assert [d[0] for d in dirs] == [
+        "states-a", "states-b", "pillars-a", "salt-dev-pillars", "localstore",
+    ]
+    assert dirs[1][1] == str(tmp_path / "states-b")
+    assert dirs[1][2] == "/srv/salt/states-b"
+
+
+@pytest.mark.parametrize(
+    "key", ["salt_state_repo", "salt_pillar_repo"],
+)
+def test_config_rejects_old_singular_keys(tmp_path, key):
+    path = tmp_path / "old.toml"
+    path.write_text(f'[samutev]\nsalt_base = "/tmp"\n{key} = "some-repo"\n')
+    with pytest.raises(sl.AppError):
+        sl.load_config(path)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '["sub/dir"]',       # no path components
+        '[".."]',
+        '[""]',
+        '"not-a-list"',      # must be a list
+        '["a", "a"]',        # duplicates
+        '["a", "localstore"]',  # clash with generated dirs
+        '["a", "salt-dev-pillars"]',
+    ],
+)
+def test_config_rejects_bad_repo_lists(tmp_path, value):
+    path = tmp_path / "bad.toml"
+    path.write_text(
+        f'[samutev]\nsalt_base = "/tmp"\nsalt_state_repos = {value}\n'
+    )
+    with pytest.raises(sl.AppError):
+        sl.load_config(path)
 
 
 def test_deep_merge():
@@ -175,6 +223,30 @@ def test_cloudinit_ca_certs_and_extras(tmp_path):
     assert doc["package_upgrade"] is True
     assert doc["ssh_authorized_keys"] == ["extra"]
     assert "packages" in doc  # generated parts stay
+
+
+def test_cloudinit_multiple_repo_roots(tmp_path):
+    """localstore/salt-dev-pillars override all repos, repos override each
+    other in config order (salt resolves same-named states from the first
+    matching root)."""
+    cfg = sl.Config(
+        salt_base=str(tmp_path),
+        salt_state_repos=["states-a", "states-b"],
+        salt_pillar_repos=["pillars-a", "pillars-b"],
+    )
+    for role in ("master", "masterless"):
+        doc = json.loads(sl.build_cloudinit(cfg, role, []))
+        conf = json.loads(doc["write_files"][0]["content"])
+        assert conf["file_roots"]["base"] == [
+            "/srv/salt/localstore",
+            "/srv/salt/states-a",
+            "/srv/salt/states-b",
+        ]
+        assert conf["pillar_roots"]["base"] == [
+            "/srv/salt/salt-dev-pillars",
+            "/srv/salt/pillars-a",
+            "/srv/salt/pillars-b",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +360,8 @@ def test_migrate_conf():
 
     data = tomllib.loads(toml_text)
     assert data["samutev"]["salt_base"] == "/home/me/salt"
-    assert data["samutev"]["salt_pillar_repo"] == "ssc-pillars"
+    assert data["samutev"]["salt_pillar_repos"] == ["ssc-pillars"]
+    assert data["samutev"]["salt_state_repos"] == ["salt-states"]
     assert data["samutev"]["trusted_ca_certs"] == ["/a.crt", "/b.crt"]
     assert data["gcp"]["zone"] == "us-east1-b"
 

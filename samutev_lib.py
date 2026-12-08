@@ -264,8 +264,8 @@ class Config:
     salt_base: str = ""
     provider: str = "multipass"
     salt_version: str = "3006.28"
-    salt_state_repo: str = "salt-states"
-    salt_pillar_repo: str = "salt-pillars"
+    salt_state_repos: list[str] = field(default_factory=lambda: ["salt-states"])
+    salt_pillar_repos: list[str] = field(default_factory=lambda: ["salt-pillars"])
     trusted_ca_certs: list[str] = field(default_factory=list)
     my_ssh_pub_key: str = ""
     ssh_private_key: str = ""
@@ -296,11 +296,15 @@ class Config:
     def timeout(self, name: str) -> int:
         return int(self.timeouts.get(name, DEFAULT_TIMEOUTS[name]))
 
+    def all_repos(self) -> list[str]:
+        """All configured state + pillar repo directory names."""
+        return [*self.salt_state_repos, *self.salt_pillar_repos]
+
     def sync_dirs(self) -> list[tuple[str, str, str]]:
         """[(name, host src path, vm dst path)] of the directories to sync."""
         names = [
-            self.salt_state_repo,
-            self.salt_pillar_repo,
+            *self.salt_state_repos,
+            *self.salt_pillar_repos,
             DEV_PILLARS_DIR,
             LOCALSTORE_DIR,
         ]
@@ -353,8 +357,8 @@ def _extract(cfg: dict[str, Any]) -> dict[str, Any]:
         ("salt_base", "samutev", "salt_base"),
         ("provider", "samutev", "provider"),
         ("salt_version", "samutev", "salt_version"),
-        ("salt_state_repo", "samutev", "salt_state_repo"),
-        ("salt_pillar_repo", "samutev", "salt_pillar_repo"),
+        ("salt_state_repos", "samutev", "salt_state_repos"),
+        ("salt_pillar_repos", "samutev", "salt_pillar_repos"),
         ("trusted_ca_certs", "samutev", "trusted_ca_certs"),
         ("my_ssh_pub_key", "samutev", "my_ssh_pub_key"),
         ("ssh_private_key", "samutev", "ssh_private_key"),
@@ -373,6 +377,16 @@ def _extract(cfg: dict[str, Any]) -> dict[str, Any]:
         ("sync_modes", "sync", "modes"),
     ]
     kwargs: dict[str, Any] = {}
+    for old_key, new_key in (
+        ("salt_state_repo", "salt_state_repos"),
+        ("salt_pillar_repo", "salt_pillar_repos"),
+    ):
+        if old_key in cfg or old_key in cfg.get("samutev", {}):
+            fail(
+                f"'{old_key}' is no longer supported - use "
+                f"'{new_key} = [\"...\"]' instead",
+                EXIT_CONFIG,
+            )
     for cfg_key, section, toml_key in mapping:
         if cfg_key in cfg:
             kwargs[cfg_key] = cfg[cfg_key]
@@ -413,9 +427,31 @@ def load_config(path: Path, profile: str | None = None) -> Config:
     for mode in [cfg.sync_default_mode, *cfg.sync_modes.values()]:
         if mode not in SYNC_MODES:
             fail(f"invalid sync mode '{mode}' (valid: {', '.join(SYNC_MODES)})", EXIT_CONFIG)
+    validate_repos(cfg)
     if not cfg.salt_base:
         fail(f"salt_base is not configured in {path}", EXIT_CONFIG)
     return cfg
+
+
+def validate_repos(cfg: Config) -> None:
+    """Repo lists must be lists of plain directory names, unique and not
+    colliding with the generated salt-dev-pillars/localstore dirs (each repo
+    becomes a mutagen session name and a /srv/salt/<name> sync target)."""
+    seen = {DEV_PILLARS_DIR, LOCALSTORE_DIR}
+    for attr in ("salt_state_repos", "salt_pillar_repos"):
+        value = getattr(cfg, attr)
+        if not isinstance(value, list):
+            fail(f"{attr} must be a list of repo directory names", EXIT_CONFIG)
+        for name in value:
+            if not isinstance(name, str) or not name or "/" in name or name in {".", ".."}:
+                fail(
+                    f"invalid {attr} entry {name!r} (must be a plain directory "
+                    "name inside salt_base, without '/')",
+                    EXIT_CONFIG,
+                )
+            if name in seen:
+                fail(f"repo '{name}' configured more than once", EXIT_CONFIG)
+            seen.add(name)
 
 
 def validate_ca_certs(cfg: Config) -> list[str]:
@@ -458,14 +494,14 @@ def build_cloudinit(cfg: Config, role: str, ca_certs: list[str]) -> str:
         services = ["salt-master"]
         file_roots = {
             "base": [
-                f"/srv/salt/{cfg.salt_state_repo}",
                 f"/srv/salt/{LOCALSTORE_DIR}",
+                *[f"/srv/salt/{repo}" for repo in cfg.salt_state_repos],
             ]
         }
         pillar_roots = {
             "base": [
                 f"/srv/salt/{DEV_PILLARS_DIR}",
-                f"/srv/salt/{cfg.salt_pillar_repo}",
+                *[f"/srv/salt/{repo}" for repo in cfg.salt_pillar_repos],
             ]
         }
         minion_conf: dict[str, Any] = {
@@ -489,14 +525,14 @@ def build_cloudinit(cfg: Config, role: str, ca_certs: list[str]) -> str:
             "fileserver_backend": ["roots"],
             "file_roots": {
                 "base": [
-                    f"/srv/salt/{cfg.salt_state_repo}",
                     f"/srv/salt/{LOCALSTORE_DIR}",
+                    *[f"/srv/salt/{repo}" for repo in cfg.salt_state_repos],
                 ]
             },
             "pillar_roots": {
                 "base": [
                     f"/srv/salt/{DEV_PILLARS_DIR}",
-                    f"/srv/salt/{cfg.salt_pillar_repo}",
+                    *[f"/srv/salt/{repo}" for repo in cfg.salt_pillar_repos],
                 ]
             },
             "state_output": "changes_id",
@@ -1238,11 +1274,11 @@ def prepare_salt_base(cfg: Config) -> None:
             f"configured salt_base '{base}' not found - please configure a valid directory",
             EXIT_CONFIG,
         )
-    for repo in (cfg.salt_state_repo, cfg.salt_pillar_repo):
+    for repo in cfg.all_repos():
         if not (base / repo).is_dir():
             fail(
                 f"configured repo '{base / repo}' not found -\n"
-                "  please clone it there or adjust salt_state_repo / salt_pillar_repo",
+                "  please clone it there or adjust salt_state_repos / salt_pillar_repos",
                 EXIT_CONFIG,
             )
     dev = base / DEV_PILLARS_DIR
@@ -1464,8 +1500,8 @@ def migrate_conf(text: str) -> str:
         "[samutev]",
         f'salt_base = "{esc(values.get("salt_base", ""))}"',
         f'salt_version = "{esc(values.get("salt_version", "3006.28"))}"',
-        f'salt_state_repo = "{esc(values.get("salt_state_repo", "salt-states"))}"',
-        f'salt_pillar_repo = "{esc(values.get("salt_pillar_repo", "salt-pillars"))}"',
+        'salt_state_repos = ["{}"]'.format(esc(values.get("salt_state_repo", "salt-states"))),
+        'salt_pillar_repos = ["{}"]'.format(esc(values.get("salt_pillar_repo", "salt-pillars"))),
         f'my_ssh_pub_key = "{esc(values.get("my_ssh_pub_key", ""))}"',
         "trusted_ca_certs = [" + ", ".join(f'"{esc(c)}"' for c in ca_certs) + "]",
         "",
