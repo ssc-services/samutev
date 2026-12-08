@@ -95,6 +95,20 @@ def test_load_config_profile(tmp_path):
     assert cfg.sync_default_mode == "two-way-safe"
 
 
+def test_dump_config(tmp_path):
+    cfg = sl.load_config(write_config(tmp_path), "work")
+    cfg.sync_modes = {"v1": "one-way-replica"}
+    text = sl.dump_config(cfg, profile="work")
+    assert "# config:" in text and "(profile: work)" in text
+    # the dump is valid TOML and reflects the profile-merged values
+    data = sl.tomllib.loads(text)
+    assert data["samutev"]["salt_base"].endswith("-work")
+    assert data["samutev"]["salt_pillar_repos"] == ["ssc-pillars"]
+    assert data["vm"]["cpu"] == 3
+    assert data["sync"]["default_mode"] == "two-way-safe"
+    assert data["sync"]["modes"] == {"v1": "one-way-replica"}
+
+
 def test_config_rejects_bad_values(tmp_path):
     path = tmp_path / "bad.toml"
     path.write_text('[samutev]\nsalt_base = "/tmp"\nprovider = "vmware"\n')

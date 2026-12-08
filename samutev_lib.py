@@ -454,6 +454,75 @@ def validate_repos(cfg: Config) -> None:
             seen.add(name)
 
 
+def dump_config(cfg: Config, profile: str | None = None) -> str:
+    """Render the resolved config as TOML (for --print-config). The output is
+    a valid samutev.toml showing exactly what a run would use."""
+
+    def toml_key(key: str) -> str:
+        return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key)
+
+    def toml_value(value: Any) -> str:
+        # json.dumps would break nested dicts: TOML inline tables use '=', not ':'
+        if isinstance(value, dict):
+            return "{" + ", ".join(f"{toml_key(k)} = {toml_value(v)}" for k, v in value.items()) + "}"
+        if isinstance(value, list):
+            return "[" + ", ".join(toml_value(v) for v in value) + "]"
+        return json.dumps(value, ensure_ascii=False)
+
+    def emit(section: str, pairs: list[tuple[str, Any]]) -> list[str]:
+        body = [
+            f"{toml_key(key)} = {toml_value(value)}"
+            for key, value in pairs
+            if value is not None
+        ]
+        if not body:
+            return []
+        return ["", f"[{section}]", *body]
+
+    header = f"# config: {cfg.path or '(defaults)'}"
+    if profile:
+        header += f" (profile: {profile})"
+    lines = [header]
+    lines += emit("samutev", [
+        ("salt_base", cfg.salt_base),
+        ("provider", cfg.provider),
+        ("salt_version", cfg.salt_version),
+        ("salt_state_repos", cfg.salt_state_repos),
+        ("salt_pillar_repos", cfg.salt_pillar_repos),
+        ("trusted_ca_certs", cfg.trusted_ca_certs),
+        ("my_ssh_pub_key", cfg.my_ssh_pub_key),
+        ("ssh_private_key", cfg.ssh_private_key),
+    ])
+    lines += emit("vm", [
+        ("cpu", cfg.cpu),
+        ("memory", cfg.memory),
+        ("disk_multipass", cfg.disk_multipass),
+        ("disk_gcp", cfg.disk_gcp),
+        ("max_parallel", cfg.max_parallel),
+        ("locale", cfg.locale),
+        ("keyboard", cfg.keyboard),
+        ("username", cfg.username),
+    ])
+    lines += emit("gcp", [
+        ("zone", cfg.gcp_zone),
+        ("fallback_machine_type", cfg.fallback_machine_type),
+    ])
+    lines += emit("sync", [
+        ("default_mode", cfg.sync_default_mode),
+        ("ignore", cfg.sync_ignore),
+        ("modes", cfg.sync_modes or None),
+    ])
+    lines += emit("timeouts", sorted(cfg.timeouts.items()))
+    if cfg.cloud_init:
+        lines += emit("cloud_init", list(cfg.cloud_init.items()))
+    if cfg.devpillars_top != DEV_PILLARS_TOP or cfg.devpillars != DEV_PILLARS:
+        lines += emit("devpillars", [
+            ("top", cfg.devpillars_top),
+            ("content", cfg.devpillars),
+        ])
+    return "\n".join(lines) + "\n"
+
+
 def validate_ca_certs(cfg: Config) -> list[str]:
     """Check the configured CA files and return all PEM certificates in them."""
     certs: list[str] = []

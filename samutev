@@ -48,6 +48,7 @@ examples:
   samutev -l                                         list vms
   samutev -r 24.04 -n testvm                         launch testvm based on a specific ubuntu lts release
   samutev --parallel 1 -s 'salt-master1 testvm1'     bootstrap the vms one after another (gentlest to the host)
+  samutev --print-config --profile work              show the final merged config for a profile
 
 resource settings (:cN cpu, :mN memory in GB, :dN disk in GB) override the
 defaults from samutev.toml ([vm] section).
@@ -78,6 +79,10 @@ done with mutagen - see 'samutev --install-mutagen' and the [sync] section.
     )
     action.add_argument(
         "--releases", action="store_true", help="list available ubuntu releases and exit"
+    )
+    action.add_argument(
+        "--print-config", action="store_true",
+        help="print the final config (base + --profile + --provider merged) as TOML and exit",
     )
     misc = parser.add_argument_group("options")
     misc.add_argument("-r", "--release", metavar="RELEASE", help="ubuntu lts release: version, codename or 'lts' (default)")
@@ -542,9 +547,16 @@ def dispatch(args: argparse.Namespace) -> int:
         sl.Mutagen(Path(os.environ.get("SAMUTEV_HOME", "~/.samutev")).expanduser()).install(force=args.force)
         return 0
 
-    actions = [args.new, args.new_with_saltmaster, args.delete, args.list, args.releases]
+    actions = [args.new, args.new_with_saltmaster, args.delete, args.list, args.releases, args.print_config]
     if sum(bool(a) for a in actions) != 1:
-        sl.fail("choose exactly one action: -n, -s, -d, -l, --releases (see -h)", sl.EXIT_USAGE)
+        sl.fail("choose exactly one action: -n, -s, -d, -l, --releases, --print-config (see -h)", sl.EXIT_USAGE)
+
+    if args.print_config:
+        cfg = sl.load_config(sl.find_config_file(args.config, SCRIPT_DIR), args.profile)
+        if args.provider:
+            cfg.provider = args.provider
+        print(sl.dump_config(cfg, profile=args.profile), end="")
+        return 0
 
     ctx = Context(args)
     if args.list:

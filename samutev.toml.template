@@ -102,6 +102,7 @@ minions = 600     # wait for minions to answer test.ping
 # optional profiles, selected with --profile <name>; keys can be
 # written flat (they override [samutev]) or as sections
 # ([profiles.work.vm], [profiles.work.gcp], ...)
+# use 'samutev --print-config --profile work' to see the merged result
 # ---------------------------------------------------------------
 # [profiles.work]
 # salt_base = "/home/me/work-project/salt"
