@@ -17,10 +17,15 @@ provider = "multipass"
 # salt master/minion version installed via apt (also added to apt-mark hold);
 # set the exact package version of your saltproject repo if needed
 salt_version = "3006.28"
- # repo directory names inside salt_base - lists, so you can sync and serve
+# repo directory names inside salt_base - lists, so you can sync and serve
 # any number of state/pillar repos. Inside the vms every repo is synced to
 # /srv/salt/<name>; earlier entries win for same-named states/pillars
-# (localstore and salt-dev-pillars are always first and override all repos)
+# (localstore and salt-dev-pillars are always first and override all repos).
+# Long lists can be written one repo per line - trailing commas are allowed:
+# salt_state_repos = [
+#     "salt-states",    # main project states
+#     "salt-common",    # additional repo, lower precedence
+# ]
 salt_state_repos = ["salt-states"]
 salt_pillar_repos = ["salt-pillars"]
 # public key deployed to root and $username inside every vm - mandatory,
